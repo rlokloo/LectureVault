@@ -1,0 +1,13 @@
+app:
+  name: LectureVault
+  environment: development
+
+paths:
+  data_dir: data
+  courses_dir: courses
+  logs_dir: logs
+  db_path: data/lecturevault.sqlite3
+
+logging:
+  level: INFO
+  file_name: lecturevault.log

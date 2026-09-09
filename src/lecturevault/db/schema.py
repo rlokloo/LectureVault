@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from .connection import open_connection
+
+
+SCHEMA_VERSION = 1
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS courses (
+    course_pk TEXT PRIMARY KEY,
+    course_code TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    name_ko TEXT NOT NULL,
+    name_en TEXT NOT NULL,
+    professor_id TEXT NOT NULL,
+    term TEXT NOT NULL,
+    lectures_per_week INTEGER NOT NULL CHECK (lectures_per_week > 0),
+    default_duration_min INTEGER NOT NULL CHECK (default_duration_min > 0),
+    total_weeks INTEGER NOT NULL CHECK (total_weeks > 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(course_code, term),
+    UNIQUE(slug, term)
+);
+
+CREATE TABLE IF NOT EXISTS lectures (
+    lecture_pk TEXT PRIMARY KEY,
+    lecture_id TEXT NOT NULL UNIQUE,
+    course_pk TEXT NOT NULL REFERENCES courses(course_pk) ON DELETE RESTRICT,
+    lecture_sequence INTEGER NOT NULL CHECK (lecture_sequence > 0),
+    lecture_date TEXT NOT NULL,
+    started_at TEXT,
+    ended_at TEXT,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(course_pk, lecture_sequence)
+);
+
+CREATE TABLE IF NOT EXISTS recordings (
+    recording_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    master_audio_path TEXT NOT NULL,
+    format TEXT,
+    duration_sec REAL,
+    sample_rate INTEGER,
+    channels INTEGER,
+    file_size INTEGER,
+    sha256 TEXT,
+    quality_status TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS markers (
+    marker_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    timestamp_sec REAL NOT NULL CHECK (timestamp_sec >= 0),
+    marker_type TEXT NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS resources (
+    resource_pk TEXT PRIMARY KEY,
+    course_pk TEXT NOT NULL REFERENCES courses(course_pk) ON DELETE CASCADE,
+    resource_type TEXT NOT NULL,
+    file_path_or_url TEXT NOT NULL,
+    file_name TEXT,
+    mime_type TEXT,
+    sha256 TEXT,
+    parse_status TEXT,
+    indexed_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    job_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    job_type TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    last_error_code TEXT,
+    last_error_message TEXT,
+    started_at TEXT,
+    completed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS job_events (
+    event_pk TEXT PRIMARY KEY,
+    job_pk TEXT NOT NULL REFERENCES jobs(job_pk) ON DELETE CASCADE,
+    from_state TEXT,
+    to_state TEXT NOT NULL,
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    artifact_type TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    schema_version TEXT,
+    sha256 TEXT,
+    producer TEXT,
+    producer_version TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transcript_segments (
+    segment_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    transcript_level TEXT NOT NULL,
+    segment_id TEXT NOT NULL,
+    start_sec REAL NOT NULL,
+    end_sec REAL NOT NULL,
+    text TEXT NOT NULL,
+    language TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(lecture_pk, transcript_level, segment_id)
+);
+
+CREATE TABLE IF NOT EXISTS ambiguities (
+    ambiguity_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    segment_id TEXT,
+    start_sec REAL,
+    end_sec REAL,
+    raw_text TEXT,
+    risk_type TEXT NOT NULL,
+    risk_level TEXT NOT NULL,
+    status TEXT NOT NULL,
+    selected_candidate TEXT,
+    manual_resolution TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS claims (
+    claim_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    claim_id TEXT NOT NULL,
+    claim_type TEXT NOT NULL,
+    topic TEXT,
+    claim_text_en TEXT NOT NULL,
+    risk_level TEXT,
+    verification_status TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(lecture_pk, claim_id)
+);
+
+CREATE TABLE IF NOT EXISTS claim_evidence (
+    evidence_pk TEXT PRIMARY KEY,
+    claim_pk TEXT NOT NULL REFERENCES claims(claim_pk) ON DELETE CASCADE,
+    source_type TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    start_sec REAL,
+    end_sec REAL,
+    locator TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS model_runs (
+    model_run_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    stage TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_version TEXT,
+    input_hash TEXT,
+    output_hash TEXT,
+    latency_ms INTEGER,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS evaluations (
+    evaluation_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    evaluation_type TEXT NOT NULL,
+    model_run_pk TEXT REFERENCES model_runs(model_run_pk) ON DELETE SET NULL,
+    metric_name TEXT NOT NULL,
+    metric_value REAL NOT NULL,
+    dataset_version TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cost_usage (
+    cost_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    model_run_pk TEXT REFERENCES model_runs(model_run_pk) ON DELETE SET NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    audio_minutes REAL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    estimated_cost REAL NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    pricing_version TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_lectures_course_date
+    ON lectures(course_pk, lecture_date);
+CREATE INDEX IF NOT EXISTS idx_jobs_lecture_state
+    ON jobs(lecture_pk, state);
+CREATE INDEX IF NOT EXISTS idx_job_events_job_created
+    ON job_events(job_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_artifacts_lecture_type
+    ON artifacts(lecture_pk, artifact_type);
+CREATE INDEX IF NOT EXISTS idx_resources_course_type
+    ON resources(course_pk, resource_type);
+CREATE INDEX IF NOT EXISTS idx_segments_lecture_level
+    ON transcript_segments(lecture_pk, transcript_level);
+CREATE INDEX IF NOT EXISTS idx_ambiguities_lecture_status
+    ON ambiguities(lecture_pk, status);
+CREATE INDEX IF NOT EXISTS idx_claims_lecture_verification
+    ON claims(lecture_pk, verification_status);
+"""
+
+
+def initialize_database(db_path: str | Path) -> None:
+    conn = open_connection(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        conn.execute(
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(SCHEMA_VERSION),),
+        )
+        conn.commit()
+    finally:
+        conn.close()

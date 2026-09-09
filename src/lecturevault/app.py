@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+import argparse
+from datetime import date
+import logging
+import sys
+import time
+
+from lecturevault.config import (
+    ensure_runtime_directories,
+    load_app_config,
+    load_courses_config,
+)
+from lecturevault.db.repository import LectureVaultRepository
+from lecturevault.db.schema import initialize_database
+from lecturevault.logging_config import configure_logging
+from lecturevault.recorder.audio_engine import RecordingConfig
+from lecturevault.recorder.device_manager import DeviceManager
+from lecturevault.recorder.markers import MarkerType
+from lecturevault.recorder.recording_service import RecordingService
+
+
+LOGGER = logging.getLogger(__name__)
+
+
+def bootstrap(app_config_path: str, courses_config_path: str):
+    app_config = load_app_config(app_config_path)
+    courses = load_courses_config(courses_config_path)
+    ensure_runtime_directories(app_config, courses)
+    configure_logging(app_config)
+    initialize_database(app_config.paths.db_path)
+
+    repo = LectureVaultRepository(app_config.paths.db_path)
+    stored = [repo.ensure_course(course) for course in courses]
+    return app_config, stored, repo
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    app_config, courses, _ = bootstrap(args.config, args.courses)
+    print(f"LectureVault initialized: {app_config.paths.project_root}")
+    print(f"Database: {app_config.paths.db_path}")
+    for course in courses:
+        print(f"Course: {course.course_code}/{course.term} - {course.name_en}")
+    return 0
+
+
+def cmd_create_lecture(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    lecture, job = repo.create_lecture(
+        course_code=args.course,
+        term=args.term,
+        lecture_sequence=args.sequence,
+        lecture_date=date.fromisoformat(args.date),
+    )
+    print(f"lecture_id={lecture.lecture_id}")
+    print(f"lecture_pk={lecture.lecture_pk}")
+    if job:
+        print(f"job_pk={job.job_pk}")
+        print(f"job_state={job.state}")
+    return 0
+
+
+def cmd_list_courses(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    for course in repo.list_courses():
+        print(f"{course.course_code}\t{course.term}\t{course.name_en}\t{course.professor_id}")
+    return 0
+
+
+def cmd_list_input_devices(args: argparse.Namespace) -> int:
+    bootstrap(args.config, args.courses)
+    manager = DeviceManager()
+    devices = manager.list_input_devices()
+    if not devices:
+        print("No input-capable microphone devices found.")
+        return 2
+    print("ID\tDEFAULT\tCHANNELS\tSAMPLE_RATE\tHOST_API\tNAME")
+    for device in devices:
+        default = "*" if device.is_default else ""
+        print(
+            f"{device.device_id}\t{default}\t{device.max_input_channels}\t"
+            f"{device.default_sample_rate:.0f}\t{device.hostapi}\t{device.name}"
+        )
+    return 0
+
+
+def _start_recording_service(args: argparse.Namespace):
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    manager = DeviceManager()
+    device, settings = manager.resolve_recording_settings(
+        selector=args.device,
+        requested_sample_rate=args.sample_rate,
+        channels=1,
+        dtype="int16",
+    )
+    print(f"input_device={device.device_id}:{device.name}")
+    print(f"sample_rate={settings.sample_rate}")
+    print("channels=1")
+    print("format=WAV/PCM16")
+
+    service = RecordingService(app_config=app_config, repository=repo)
+    service.start(
+        lecture_id=args.lecture_id,
+        recording_config=RecordingConfig(
+            sample_rate=settings.sample_rate,
+            channels=1,
+            dtype="int16",
+            sample_width_bytes=2,
+            blocksize=args.blocksize,
+            device_id=settings.device_id,
+        ),
+        allow_retry=args.retry,
+    )
+    return service
+
+
+def _print_finalized(finalized) -> None:
+    print(f"recording_path={finalized.recording.master_audio_path}")
+    print(f"duration_sec={finalized.recording.duration_sec:.3f}")
+    print(f"sha256={finalized.recording.sha256}")
+    print(f"job_state={finalized.job.state}")
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    service = _start_recording_service(args)
+    print("Recording started.")
+
+    try:
+        if args.duration is not None:
+            if args.duration <= 0:
+                raise ValueError("--duration must be > 0")
+            deadline = time.monotonic() + args.duration
+            while time.monotonic() < deadline:
+                time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+            finalized = service.stop()
+            _print_finalized(finalized)
+            return 0
+
+        print("Commands: p=pause, r=resume, i=IMPORTANT, u=UNCLEAR, e=EXAM, s=stop")
+        while True:
+            command = input("record> ").strip().lower()
+            if command == "p":
+                service.pause()
+                print(f"paused_at={service.position_sec:.3f}s")
+            elif command == "r":
+                service.resume()
+                print(f"resumed_at={service.position_sec:.3f}s")
+            elif command in {"i", "u", "e"}:
+                marker_type = {
+                    "i": MarkerType.IMPORTANT,
+                    "u": MarkerType.UNCLEAR,
+                    "e": MarkerType.EXAM,
+                }[command]
+                marker = service.add_marker(marker_type)
+                print(f"marker={marker.marker_type}@{marker.timestamp_sec:.3f}s")
+            elif command == "s":
+                finalized = service.stop()
+                _print_finalized(finalized)
+                return 0
+            elif command:
+                print("Unknown command. Use p/r/i/u/e/s.")
+    except KeyboardInterrupt:
+        print("\nCtrl+C received; finalizing captured audio safely...")
+        finalized = service.stop()
+        _print_finalized(finalized)
+        return 0
+    except Exception:
+        try:
+            partial = service.abort(reason="record_command_failed")
+            if partial:
+                print(f"partial_audio={partial}", file=sys.stderr)
+        except Exception:
+            LOGGER.exception("Failed while aborting recorder")
+        raise
+
+
+def cmd_show_lecture(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    lecture = repo.get_lecture(args.lecture_id)
+    if lecture is None:
+        raise KeyError(f"Lecture not found: {args.lecture_id}")
+    job = repo.get_pipeline_job_for_lecture(lecture.lecture_pk)
+    recording = repo.get_recording_for_lecture(lecture.lecture_pk)
+    markers = repo.list_markers(lecture.lecture_pk)
+
+    print(f"lecture_id={lecture.lecture_id}")
+    print(f"lecture_status={lecture.status}")
+    print(f"started_at={lecture.started_at}")
+    print(f"ended_at={lecture.ended_at}")
+    if job:
+        print(f"job_pk={job.job_pk}")
+        print(f"job_state={job.state}")
+        print(f"job_attempt_count={job.attempt_count}")
+    if recording:
+        print(f"recording_path={recording.master_audio_path}")
+        print(f"recording_duration_sec={recording.duration_sec}")
+        print(f"recording_sha256={recording.sha256}")
+    else:
+        print("recording_path=None")
+    print(f"marker_count={len(markers)}")
+    for marker in markers:
+        note = f" note={marker.note}" if marker.note else ""
+        print(f"marker={marker.marker_type}@{marker.timestamp_sec:.3f}s{note}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="lecturevault")
+    parser.add_argument("--config", default="config/app.yaml")
+    parser.add_argument("--courses", default="config/courses.yaml")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    init = sub.add_parser("init", help="Initialize directories, database, and configured courses")
+    init.set_defaults(func=cmd_init)
+
+    list_courses = sub.add_parser("list-courses", help="List configured courses")
+    list_courses.set_defaults(func=cmd_list_courses)
+
+    create = sub.add_parser("create-lecture", help="Create one lecture and its pipeline job")
+    create.add_argument("--course", required=True)
+    create.add_argument("--term", required=True)
+    create.add_argument("--sequence", type=int, required=True)
+    create.add_argument("--date", required=True, help="YYYY-MM-DD")
+    create.set_defaults(func=cmd_create_lecture)
+
+    devices = sub.add_parser("list-input-devices", help="List microphone-capable input devices")
+    devices.set_defaults(func=cmd_list_input_devices)
+
+    record = sub.add_parser("record", help="Record audio for an existing lecture")
+    record.add_argument("--lecture-id", required=True)
+    record.add_argument("--device", default="default", help="Device id, unique name fragment, or 'default'")
+    record.add_argument("--sample-rate", type=int, default=48_000)
+    record.add_argument("--blocksize", type=int, default=2_048)
+    record.add_argument("--duration", type=float, help="Non-interactive recording duration in seconds")
+    record.add_argument("--retry", action="store_true", help="Retry only when job state is FAILED_RECORDING")
+    record.set_defaults(func=cmd_record)
+
+    show = sub.add_parser("show-lecture", help="Show lecture recording/job/marker status")
+    show.add_argument("--lecture-id", required=True)
+    show.set_defaults(func=cmd_show_lecture)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        LOGGER.exception("LectureVault command failed")
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

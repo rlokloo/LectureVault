@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+
+from lecturevault.pipeline.states import JobState, JobType
+
+
+@dataclass(frozen=True)
+class Course:
+    course_pk: str
+    course_code: str
+    slug: str
+    name_ko: str
+    name_en: str
+    professor_id: str
+    term: str
+    lectures_per_week: int
+    default_duration_min: int
+    total_weeks: int
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class Lecture:
+    lecture_pk: str
+    lecture_id: str
+    course_pk: str
+    lecture_sequence: int
+    lecture_date: date
+    status: JobState
+    created_at: str
+    updated_at: str
+    started_at: str | None = None
+    ended_at: str | None = None
+
+
+@dataclass(frozen=True)
+class Job:
+    job_pk: str
+    lecture_pk: str | None
+    job_type: JobType
+    state: JobState
+    attempt_count: int
+    created_at: str
+    updated_at: str
+    started_at: str | None = None
+    completed_at: str | None = None
+    last_error_code: str | None = None
+    last_error_message: str | None = None
+
+
+@dataclass(frozen=True)
+class Artifact:
+    artifact_pk: str
+    lecture_pk: str | None
+    artifact_type: str
+    file_path: str
+    schema_version: str | None
+    sha256: str | None
+    producer: str | None
+    producer_version: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class Recording:
+    recording_pk: str
+    lecture_pk: str
+    master_audio_path: str
+    format: str | None
+    duration_sec: float | None
+    sample_rate: int | None
+    channels: int | None
+    file_size: int | None
+    sha256: str | None
+    quality_status: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class Marker:
+    marker_pk: str
+    lecture_pk: str
+    timestamp_sec: float
+    marker_type: str
+    note: str | None
+    created_at: str

@@ -1,0 +1,594 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from pathlib import Path
+import sqlite3
+import uuid
+
+from lecturevault.config import CourseConfig
+from lecturevault.identity import make_lecture_id
+from lecturevault.pipeline.states import (
+    BLOCKED_STATES,
+    FAILURE_STATES,
+    JobState,
+    JobType,
+    validate_transition,
+)
+
+from .connection import open_connection, transaction
+from .models import Artifact, Course, Job, Lecture, Marker, Recording
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def new_pk(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex}"
+
+
+def _row_to_course(row: sqlite3.Row) -> Course:
+    return Course(**dict(row))
+
+
+def _row_to_lecture(row: sqlite3.Row) -> Lecture:
+    data = dict(row)
+    data["lecture_date"] = date.fromisoformat(data["lecture_date"])
+    data["status"] = JobState(data["status"])
+    return Lecture(**data)
+
+
+def _row_to_job(row: sqlite3.Row) -> Job:
+    data = dict(row)
+    data["job_type"] = JobType(data["job_type"])
+    data["state"] = JobState(data["state"])
+    return Job(**data)
+
+
+def _row_to_artifact(row: sqlite3.Row) -> Artifact:
+    return Artifact(**dict(row))
+
+
+def _row_to_recording(row: sqlite3.Row) -> Recording:
+    return Recording(**dict(row))
+
+
+def _row_to_marker(row: sqlite3.Row) -> Marker:
+    return Marker(**dict(row))
+
+
+class LectureVaultRepository:
+    def __init__(self, db_path: str | Path):
+        self.db_path = Path(db_path)
+
+    def ensure_course(self, course: CourseConfig) -> Course:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM courses WHERE course_code = ? AND term = ?",
+                (course.code, course.term),
+            ).fetchone()
+
+            if row is None:
+                course_pk = new_pk("course")
+                conn.execute(
+                    """
+                    INSERT INTO courses(
+                        course_pk, course_code, slug, name_ko, name_en,
+                        professor_id, term, lectures_per_week,
+                        default_duration_min, total_weeks, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        course_pk,
+                        course.code,
+                        course.slug,
+                        course.name_ko,
+                        course.name_en,
+                        course.professor_id,
+                        course.term,
+                        course.lectures_per_week,
+                        course.default_duration_min,
+                        course.total_weeks,
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM courses WHERE course_pk = ?", (course_pk,)
+                ).fetchone()
+            else:
+                conn.execute(
+                    """
+                    UPDATE courses
+                    SET slug = ?, name_ko = ?, name_en = ?, professor_id = ?,
+                        lectures_per_week = ?, default_duration_min = ?,
+                        total_weeks = ?, updated_at = ?
+                    WHERE course_pk = ?
+                    """,
+                    (
+                        course.slug,
+                        course.name_ko,
+                        course.name_en,
+                        course.professor_id,
+                        course.lectures_per_week,
+                        course.default_duration_min,
+                        course.total_weeks,
+                        now,
+                        row["course_pk"],
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM courses WHERE course_pk = ?", (row["course_pk"],)
+                ).fetchone()
+
+        assert row is not None
+        return _row_to_course(row)
+
+    def get_course(self, course_code: str, term: str) -> Course | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM courses WHERE course_code = ? AND term = ?",
+                (course_code.upper(), term),
+            ).fetchone()
+            return _row_to_course(row) if row else None
+        finally:
+            conn.close()
+
+    def list_courses(self) -> list[Course]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM courses ORDER BY term, course_code"
+            ).fetchall()
+            return [_row_to_course(row) for row in rows]
+        finally:
+            conn.close()
+
+    def create_lecture(
+        self,
+        *,
+        course_code: str,
+        term: str,
+        lecture_sequence: int,
+        lecture_date: date,
+        create_pipeline_job: bool = True,
+    ) -> tuple[Lecture, Job | None]:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            course = conn.execute(
+                "SELECT * FROM courses WHERE course_code = ? AND term = ?",
+                (course_code.upper(), term),
+            ).fetchone()
+            if course is None:
+                raise KeyError(f"Course not found: {course_code}/{term}")
+
+            lecture_id = make_lecture_id(
+                course_code=course["course_code"],
+                term=course["term"],
+                lecture_date=lecture_date,
+                sequence=lecture_sequence,
+            )
+            lecture_pk = new_pk("lecture")
+            conn.execute(
+                """
+                INSERT INTO lectures(
+                    lecture_pk, lecture_id, course_pk, lecture_sequence,
+                    lecture_date, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    lecture_pk,
+                    lecture_id,
+                    course["course_pk"],
+                    lecture_sequence,
+                    lecture_date.isoformat(),
+                    JobState.CREATED.value,
+                    now,
+                    now,
+                ),
+            )
+
+            job: Job | None = None
+            if create_pipeline_job:
+                job_pk = new_pk("job")
+                conn.execute(
+                    """
+                    INSERT INTO jobs(
+                        job_pk, lecture_pk, job_type, state,
+                        attempt_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (
+                        job_pk,
+                        lecture_pk,
+                        JobType.LECTURE_PIPELINE.value,
+                        JobState.CREATED.value,
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO job_events(event_pk, job_pk, from_state, to_state, reason, created_at)
+                    VALUES (?, ?, NULL, ?, ?, ?)
+                    """,
+                    (new_pk("event"), job_pk, JobState.CREATED.value, "job_created", now),
+                )
+                job_row = conn.execute(
+                    "SELECT * FROM jobs WHERE job_pk = ?", (job_pk,)
+                ).fetchone()
+                assert job_row is not None
+                job = _row_to_job(job_row)
+
+            lecture_row = conn.execute(
+                "SELECT * FROM lectures WHERE lecture_pk = ?", (lecture_pk,)
+            ).fetchone()
+            assert lecture_row is not None
+            lecture = _row_to_lecture(lecture_row)
+
+        return lecture, job
+
+    def get_lecture(self, lecture_id: str) -> Lecture | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM lectures WHERE lecture_id = ?", (lecture_id,)
+            ).fetchone()
+            return _row_to_lecture(row) if row else None
+        finally:
+            conn.close()
+
+    def get_job(self, job_pk: str) -> Job | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_pk = ?", (job_pk,)
+            ).fetchone()
+            return _row_to_job(row) if row else None
+        finally:
+            conn.close()
+
+    def get_pipeline_job_for_lecture(self, lecture_pk: str) -> Job | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE lecture_pk = ? AND job_type = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (lecture_pk, JobType.LECTURE_PIPELINE.value),
+            ).fetchone()
+            return _row_to_job(row) if row else None
+        finally:
+            conn.close()
+
+    def transition_job(
+        self,
+        job_pk: str,
+        target: JobState,
+        *,
+        reason: str | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> Job:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE job_pk = ?", (job_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Job not found: {job_pk}")
+
+            current = JobState(row["state"])
+            validate_transition(current, target)
+
+            started_at = row["started_at"] or (now if target != JobState.CREATED else None)
+            completed_at = now if target == JobState.ARCHIVED or target in FAILURE_STATES else None
+
+            conn.execute(
+                """
+                UPDATE jobs
+                SET state = ?, started_at = ?, completed_at = ?,
+                    last_error_code = ?, last_error_message = ?, updated_at = ?
+                WHERE job_pk = ?
+                """,
+                (
+                    target.value,
+                    started_at,
+                    completed_at,
+                    error_code,
+                    error_message,
+                    now,
+                    job_pk,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO job_events(event_pk, job_pk, from_state, to_state, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (new_pk("event"), job_pk, current.value, target.value, reason, now),
+            )
+
+            if row["lecture_pk"]:
+                conn.execute(
+                    "UPDATE lectures SET status = ?, updated_at = ? WHERE lecture_pk = ?",
+                    (target.value, now, row["lecture_pk"]),
+                )
+
+            updated = conn.execute("SELECT * FROM jobs WHERE job_pk = ?", (job_pk,)).fetchone()
+            assert updated is not None
+            return _row_to_job(updated)
+
+    def retry_job(self, job_pk: str, resume_state: JobState, *, reason: str) -> Job:
+        """Resume a failed/blocked job at an explicit safe checkpoint.
+
+        Retry is deliberately not treated as an ordinary transition. The caller must
+        choose the checkpoint based on persisted artifacts and input hashes.
+        """
+        if resume_state in FAILURE_STATES or resume_state in BLOCKED_STATES:
+            raise ValueError("resume_state must be an active pipeline state")
+        if resume_state == JobState.ARCHIVED:
+            raise ValueError("Cannot retry directly into ARCHIVED")
+
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE job_pk = ?", (job_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Job not found: {job_pk}")
+
+            current = JobState(row["state"])
+            if current not in FAILURE_STATES and current not in BLOCKED_STATES:
+                raise ValueError(f"Job is not retryable from state {current}")
+
+            conn.execute(
+                """
+                UPDATE jobs
+                SET state = ?, attempt_count = attempt_count + 1,
+                    completed_at = NULL, last_error_code = NULL,
+                    last_error_message = NULL, updated_at = ?
+                WHERE job_pk = ?
+                """,
+                (resume_state.value, now, job_pk),
+            )
+            conn.execute(
+                """
+                INSERT INTO job_events(event_pk, job_pk, from_state, to_state, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (new_pk("event"), job_pk, current.value, resume_state.value, reason, now),
+            )
+            if row["lecture_pk"]:
+                conn.execute(
+                    "UPDATE lectures SET status = ?, updated_at = ? WHERE lecture_pk = ?",
+                    (resume_state.value, now, row["lecture_pk"]),
+                )
+
+            updated = conn.execute("SELECT * FROM jobs WHERE job_pk = ?", (job_pk,)).fetchone()
+            assert updated is not None
+            return _row_to_job(updated)
+
+    def create_artifact(
+        self,
+        *,
+        lecture_pk: str | None,
+        artifact_type: str,
+        file_path: str | Path,
+        schema_version: str | None = None,
+        sha256: str | None = None,
+        producer: str | None = None,
+        producer_version: str | None = None,
+    ) -> Artifact:
+        now = utc_now_iso()
+        artifact_pk = new_pk("artifact")
+        absolute_path = str(Path(file_path).resolve())
+        with transaction(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO artifacts(
+                    artifact_pk, lecture_pk, artifact_type, file_path,
+                    schema_version, sha256, producer, producer_version, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    artifact_pk,
+                    lecture_pk,
+                    artifact_type,
+                    absolute_path,
+                    schema_version,
+                    sha256,
+                    producer,
+                    producer_version,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM artifacts WHERE artifact_pk = ?", (artifact_pk,)
+            ).fetchone()
+            assert row is not None
+            return _row_to_artifact(row)
+
+
+
+    def set_lecture_started(self, lecture_pk: str) -> Lecture:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM lectures WHERE lecture_pk = ?", (lecture_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Lecture not found: {lecture_pk}")
+            started_at = row["started_at"] or now
+            conn.execute(
+                "UPDATE lectures SET started_at = ?, updated_at = ? WHERE lecture_pk = ?",
+                (started_at, now, lecture_pk),
+            )
+            updated = conn.execute("SELECT * FROM lectures WHERE lecture_pk = ?", (lecture_pk,)).fetchone()
+            assert updated is not None
+            return _row_to_lecture(updated)
+
+    def set_lecture_ended(self, lecture_pk: str) -> Lecture:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM lectures WHERE lecture_pk = ?", (lecture_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Lecture not found: {lecture_pk}")
+            conn.execute(
+                "UPDATE lectures SET ended_at = ?, updated_at = ? WHERE lecture_pk = ?",
+                (now, now, lecture_pk),
+            )
+            updated = conn.execute("SELECT * FROM lectures WHERE lecture_pk = ?", (lecture_pk,)).fetchone()
+            assert updated is not None
+            return _row_to_lecture(updated)
+
+    def get_recording_for_lecture(self, lecture_pk: str) -> Recording | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM recordings WHERE lecture_pk = ? ORDER BY created_at DESC LIMIT 1",
+                (lecture_pk,),
+            ).fetchone()
+            return _row_to_recording(row) if row else None
+        finally:
+            conn.close()
+
+    def register_finalized_recording(
+        self,
+        *,
+        lecture_pk: str,
+        master_audio_path: str | Path,
+        format: str,
+        duration_sec: float,
+        sample_rate: int,
+        channels: int,
+        file_size: int,
+        sha256: str,
+        quality_status: str,
+    ) -> tuple[Recording, Artifact]:
+        now = utc_now_iso()
+        absolute_path = str(Path(master_audio_path).resolve())
+        recording_pk = new_pk("recording")
+        artifact_pk = new_pk("artifact")
+        with transaction(self.db_path) as conn:
+            lecture = conn.execute(
+                "SELECT lecture_pk FROM lectures WHERE lecture_pk = ?", (lecture_pk,)
+            ).fetchone()
+            if lecture is None:
+                raise KeyError(f"Lecture not found: {lecture_pk}")
+            existing = conn.execute(
+                "SELECT recording_pk FROM recordings WHERE lecture_pk = ?", (lecture_pk,)
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(f"Lecture already has a finalized recording: {lecture_pk}")
+
+            conn.execute(
+                """
+                INSERT INTO recordings(
+                    recording_pk, lecture_pk, master_audio_path, format,
+                    duration_sec, sample_rate, channels, file_size, sha256,
+                    quality_status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    recording_pk,
+                    lecture_pk,
+                    absolute_path,
+                    format,
+                    duration_sec,
+                    sample_rate,
+                    channels,
+                    file_size,
+                    sha256,
+                    quality_status,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO artifacts(
+                    artifact_pk, lecture_pk, artifact_type, file_path,
+                    schema_version, sha256, producer, producer_version, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    artifact_pk,
+                    lecture_pk,
+                    "MASTER_AUDIO",
+                    absolute_path,
+                    "1.0",
+                    sha256,
+                    "lecturevault.recorder.audio_engine",
+                    "stage1-v1",
+                    now,
+                ),
+            )
+            recording_row = conn.execute(
+                "SELECT * FROM recordings WHERE recording_pk = ?", (recording_pk,)
+            ).fetchone()
+            artifact_row = conn.execute(
+                "SELECT * FROM artifacts WHERE artifact_pk = ?", (artifact_pk,)
+            ).fetchone()
+            assert recording_row is not None and artifact_row is not None
+            return _row_to_recording(recording_row), _row_to_artifact(artifact_row)
+
+    def create_marker(
+        self,
+        *,
+        lecture_pk: str,
+        timestamp_sec: float,
+        marker_type: str,
+        note: str | None = None,
+    ) -> Marker:
+        if timestamp_sec < 0:
+            raise ValueError("timestamp_sec must be >= 0")
+        normalized = marker_type.strip().upper()
+        if normalized not in {"IMPORTANT", "UNCLEAR", "EXAM"}:
+            raise ValueError(f"Unsupported marker type: {marker_type}")
+        now = utc_now_iso()
+        marker_pk = new_pk("marker")
+        with transaction(self.db_path) as conn:
+            lecture = conn.execute(
+                "SELECT lecture_pk FROM lectures WHERE lecture_pk = ?", (lecture_pk,)
+            ).fetchone()
+            if lecture is None:
+                raise KeyError(f"Lecture not found: {lecture_pk}")
+            conn.execute(
+                """
+                INSERT INTO markers(
+                    marker_pk, lecture_pk, timestamp_sec, marker_type, note, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (marker_pk, lecture_pk, float(timestamp_sec), normalized, note, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM markers WHERE marker_pk = ?", (marker_pk,)
+            ).fetchone()
+            assert row is not None
+            return _row_to_marker(row)
+
+    def list_markers(self, lecture_pk: str) -> list[Marker]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM markers WHERE lecture_pk = ? ORDER BY timestamp_sec, created_at",
+                (lecture_pk,),
+            ).fetchall()
+            return [_row_to_marker(row) for row in rows]
+        finally:
+            conn.close()
+
+
+    def list_job_events(self, job_pk: str) -> list[dict[str, str | None]]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT from_state, to_state, reason, created_at
+                FROM job_events WHERE job_pk = ?
+                ORDER BY created_at, rowid
+                """,
+                (job_pk,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
