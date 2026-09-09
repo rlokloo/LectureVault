@@ -133,6 +133,8 @@ class AudioRecorder:
         self._temp_path: Path | None = None
         self._frames_captured = 0
         self._frames_lock = threading.Lock()
+        self._level_lock = threading.Lock()
+        self._input_level = 0.0
         self._fatal_error: str | None = None
         self._stream_warnings: list[str] = []
 
@@ -151,6 +153,17 @@ class AudioRecorder:
     def stream_warnings(self) -> tuple[str, ...]:
         return tuple(self._stream_warnings)
 
+    @property
+    def input_level(self) -> float:
+        """Approximate current input peak as a normalized 0.0..1.0 value.
+
+        This is intended for the GUI level meter, not for scientific audio
+        measurement. Sampling is deliberately sparse to keep the realtime callback
+        lightweight.
+        """
+        with self._level_lock:
+            return self._input_level
+
     def _set_state(self, state: RecorderState) -> None:
         with self._state_lock:
             self._state = state
@@ -159,9 +172,21 @@ class AudioRecorder:
         if status:
             self._stream_warnings.append(str(status))
         if self._paused.is_set():
+            with self._level_lock:
+                self._input_level = 0.0
             return
 
         payload = bytes(indata)
+        try:
+            samples = memoryview(payload).cast("h")
+            if samples:
+                step = max(1, len(samples) // 64)
+                peak = max(abs(int(samples[i])) for i in range(0, len(samples), step))
+                level = min(1.0, peak / 32767.0)
+                with self._level_lock:
+                    self._input_level = max(level, self._input_level * 0.72)
+        except (TypeError, ValueError):
+            pass
         try:
             self._queue.put_nowait(payload)
         except queue.Full:
@@ -230,6 +255,8 @@ class AudioRecorder:
         if self.state != RecorderState.RECORDING:
             raise RecordingError(f"Cannot pause recorder from state {self.state}")
         self._paused.set()
+        with self._level_lock:
+            self._input_level = 0.0
         self._set_state(RecorderState.PAUSED)
 
     def resume(self) -> None:

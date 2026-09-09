@@ -84,6 +84,40 @@ def cmd_list_input_devices(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_probe_input_devices(args: argparse.Namespace) -> int:
+    bootstrap(args.config, args.courses)
+    manager = DeviceManager()
+    probes = manager.list_probed_input_devices(requested_sample_rate=args.sample_rate)
+    if not probes:
+        print("No input-capable microphone devices found.")
+        return 2
+    print("ID\tRECOMMENDED\tDEFAULT\tUSABLE\tRATE\tHOST_API\tNAME\tERROR")
+    for probe in probes:
+        device = probe.device
+        recommended = "*" if probe.recommended else ""
+        default = "*" if device.is_default else ""
+        usable = "YES" if probe.usable else "NO"
+        rate = str(probe.sample_rate or "")
+        error = probe.error or ""
+        print(
+            f"{device.device_id}\t{recommended}\t{default}\t{usable}\t{rate}\t"
+            f"{device.hostapi}\t{device.name}\t{error}"
+        )
+    return 0 if any(probe.usable for probe in probes) else 2
+
+
+def cmd_gui(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    courses = load_courses_config(args.courses)
+    from lecturevault.recorder.recorder_gui import run_recorder_gui
+
+    return run_recorder_gui(
+        app_config=app_config,
+        courses=courses,
+        repository=repo,
+    )
+
+
 def _start_recording_service(args: argparse.Namespace):
     app_config, _, repo = bootstrap(args.config, args.courses)
     manager = DeviceManager()
@@ -226,6 +260,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     devices = sub.add_parser("list-input-devices", help="List microphone-capable input devices")
     devices.set_defaults(func=cmd_list_input_devices)
+
+    probe_devices = sub.add_parser(
+        "probe-input-devices",
+        help="Open/close-test input devices and show the recommended usable microphone",
+    )
+    probe_devices.add_argument("--sample-rate", type=int, default=48_000)
+    probe_devices.set_defaults(func=cmd_probe_input_devices)
+
+    gui = sub.add_parser("gui", help="Launch the Stage 2 LectureVault Recorder GUI")
+    gui.set_defaults(func=cmd_gui)
 
     record = sub.add_parser("record", help="Record audio for an existing lecture")
     record.add_argument("--lecture-id", required=True)

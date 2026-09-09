@@ -108,6 +108,12 @@ class RecordingService:
             return 0.0
         return self.recorder.position_sec
 
+    @property
+    def input_level(self) -> float:
+        if self.recorder is None:
+            return 0.0
+        return self.recorder.input_level
+
     def pause(self) -> None:
         self._require_active().pause()
 

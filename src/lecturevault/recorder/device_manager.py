@@ -30,6 +30,15 @@ class RecordingDeviceSettings:
     dtype: str = "int16"
 
 
+@dataclass(frozen=True)
+class DeviceProbeResult:
+    device: InputDevice
+    usable: bool
+    sample_rate: int | None
+    error: str | None = None
+    recommended: bool = False
+
+
 class DeviceBackend(Protocol):
     def query_devices(self) -> list[dict[str, Any]]: ...
 
@@ -59,7 +68,7 @@ class SoundDeviceBackend:
             import sounddevice as sd
         except ImportError as exc:  # pragma: no cover - install-time/runtime path
             raise SoundDeviceUnavailableError(
-                "sounddevice is not installed. Reinstall LectureVault Stage 1 with "
+                "sounddevice is not installed. Reinstall LectureVault with "
                 "`pip install -e \".[dev]\"`."
             ) from exc
         self._sd = sd
@@ -95,8 +104,40 @@ class SoundDeviceBackend:
             dtype=dtype,
         )
 
+    def probe_input_stream(
+        self,
+        *,
+        device: int | None,
+        channels: int,
+        samplerate: int,
+        dtype: str,
+    ) -> None:
+        """Open and immediately close a real PortAudio stream.
+
+        ``check_input_settings`` alone can report success for Windows endpoints
+        that are still rejected by ``Pa_OpenStream`` (observed with WDM-KS on the
+        reference laptop).  This probe catches that class of device-enumeration
+        false positive before a lecture recording starts.
+        """
+
+        stream = self._sd.RawInputStream(
+            samplerate=samplerate,
+            device=device,
+            channels=channels,
+            dtype=dtype,
+            callback=None,
+        )
+        stream.close()
+
 
 class DeviceManager:
+    HOST_API_PRIORITY = {
+        "windows wasapi": 100,
+        "windows directsound": 70,
+        "mme": 60,
+        "windows wdm-ks": 40,
+    }
+
     def __init__(self, backend: DeviceBackend | None = None):
         self.backend = backend or SoundDeviceBackend()
 
@@ -155,6 +196,146 @@ class DeviceManager:
             )
         return matches[0]
 
+    def _validate_settings(
+        self,
+        *,
+        device: InputDevice,
+        samplerate: int,
+        channels: int,
+        dtype: str,
+    ) -> None:
+        self.backend.check_input_settings(
+            device=device.device_id,
+            channels=channels,
+            samplerate=samplerate,
+            dtype=dtype,
+        )
+        probe = getattr(self.backend, "probe_input_stream", None)
+        if probe is not None:
+            probe(
+                device=device.device_id,
+                channels=channels,
+                samplerate=samplerate,
+                dtype=dtype,
+            )
+
+    def probe_input_device(
+        self,
+        device: InputDevice,
+        *,
+        requested_sample_rate: int = 48_000,
+        channels: int = 1,
+        dtype: str = "int16",
+    ) -> DeviceProbeResult:
+        rates = [int(requested_sample_rate)]
+        native_rate = int(round(device.default_sample_rate))
+        if native_rate > 0 and native_rate not in rates:
+            rates.append(native_rate)
+
+        errors: list[str] = []
+        for sample_rate in rates:
+            try:
+                self._validate_settings(
+                    device=device,
+                    samplerate=sample_rate,
+                    channels=channels,
+                    dtype=dtype,
+                )
+                return DeviceProbeResult(
+                    device=device,
+                    usable=True,
+                    sample_rate=sample_rate,
+                )
+            except Exception as exc:  # backend-specific error types vary
+                errors.append(f"{sample_rate} Hz: {exc}")
+
+        return DeviceProbeResult(
+            device=device,
+            usable=False,
+            sample_rate=None,
+            error="; ".join(errors) or "Unknown input-device failure",
+        )
+
+    def _preference_score(self, probe: DeviceProbeResult) -> int:
+        if not probe.usable:
+            return -100_000
+
+        device = probe.device
+        score = self.HOST_API_PRIORITY.get(device.hostapi.casefold(), 20)
+        name = device.name.casefold()
+
+        if device.is_default:
+            score += 500
+        if "microphone" in name:
+            score += 50
+        if "mic" in name:
+            score += 10
+        if "array" in name:
+            score += 10
+        if "soundwire" in name:
+            score += 5
+
+        # These are commonly loopback/output endpoints and are poor defaults for
+        # a classroom capture workflow even if PortAudio can technically open them.
+        if "stereo mix" in name or "stereomix" in name:
+            score -= 500
+        if "speaker" in name or "output" in name:
+            score -= 300
+
+        return score
+
+    def list_probed_input_devices(
+        self,
+        *,
+        requested_sample_rate: int = 48_000,
+        channels: int = 1,
+        dtype: str = "int16",
+    ) -> list[DeviceProbeResult]:
+        probes = [
+            self.probe_input_device(
+                device,
+                requested_sample_rate=requested_sample_rate,
+                channels=channels,
+                dtype=dtype,
+            )
+            for device in self.list_input_devices()
+        ]
+        usable = [probe for probe in probes if probe.usable]
+        recommended_id: int | None = None
+        if usable:
+            recommended_id = max(usable, key=self._preference_score).device.device_id
+
+        return [
+            DeviceProbeResult(
+                device=probe.device,
+                usable=probe.usable,
+                sample_rate=probe.sample_rate,
+                error=probe.error,
+                recommended=probe.device.device_id == recommended_id,
+            )
+            for probe in probes
+        ]
+
+    def recommended_input_device(
+        self,
+        *,
+        requested_sample_rate: int = 48_000,
+        channels: int = 1,
+        dtype: str = "int16",
+    ) -> DeviceProbeResult:
+        probes = self.list_probed_input_devices(
+            requested_sample_rate=requested_sample_rate,
+            channels=channels,
+            dtype=dtype,
+        )
+        recommended = next((probe for probe in probes if probe.recommended), None)
+        if recommended is None:
+            details = "; ".join(
+                f"{p.device.device_id}:{p.device.name}: {p.error}" for p in probes
+            )
+            raise AudioDeviceError(f"No usable input device was found. {details}")
+        return recommended
+
     def resolve_recording_settings(
         self,
         *,
@@ -164,7 +345,23 @@ class DeviceManager:
         dtype: str = "int16",
     ) -> tuple[InputDevice, RecordingDeviceSettings]:
         if channels != 1:
-            raise AudioDeviceError("LectureVault Stage 1 records mono audio only (channels=1).")
+            raise AudioDeviceError("LectureVault records mono audio only (channels=1).")
+
+        is_default_selector = selector is None or str(selector).strip().lower() in {"", "default"}
+        if is_default_selector:
+            recommended = self.recommended_input_device(
+                requested_sample_rate=requested_sample_rate,
+                channels=channels,
+                dtype=dtype,
+            )
+            device = recommended.device
+            assert recommended.sample_rate is not None
+            return device, RecordingDeviceSettings(
+                device_id=device.device_id,
+                sample_rate=recommended.sample_rate,
+                channels=channels,
+                dtype=dtype,
+            )
 
         device = self.resolve_device(selector)
         if device.max_input_channels < channels:
@@ -172,31 +369,21 @@ class DeviceManager:
                 f"Device {device.device_id} supports only {device.max_input_channels} input channel(s)."
             )
 
-        sample_rates: list[int] = [int(requested_sample_rate)]
-        fallback = int(round(device.default_sample_rate))
-        if fallback > 0 and fallback not in sample_rates:
-            sample_rates.append(fallback)
+        probe = self.probe_input_device(
+            device,
+            requested_sample_rate=requested_sample_rate,
+            channels=channels,
+            dtype=dtype,
+        )
+        if not probe.usable or probe.sample_rate is None:
+            raise AudioDeviceError(
+                f"Could not open input device {device.device_id} ({device.name}) with "
+                f"supported settings. {probe.error}"
+            )
 
-        errors: list[str] = []
-        for sample_rate in sample_rates:
-            try:
-                self.backend.check_input_settings(
-                    device=device.device_id,
-                    channels=channels,
-                    samplerate=sample_rate,
-                    dtype=dtype,
-                )
-                return device, RecordingDeviceSettings(
-                    device_id=device.device_id,
-                    sample_rate=sample_rate,
-                    channels=channels,
-                    dtype=dtype,
-                )
-            except Exception as exc:  # backend-specific error types vary
-                errors.append(f"{sample_rate} Hz: {exc}")
-
-        joined = "; ".join(errors)
-        raise AudioDeviceError(
-            f"Could not open input device {device.device_id} ({device.name}) with "
-            f"supported Stage 1 settings. {joined}"
+        return device, RecordingDeviceSettings(
+            device_id=device.device_id,
+            sample_rate=probe.sample_rate,
+            channels=channels,
+            dtype=dtype,
         )

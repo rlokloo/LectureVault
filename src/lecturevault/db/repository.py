@@ -230,6 +230,22 @@ class LectureVaultRepository:
 
         return lecture, job
 
+    def next_lecture_sequence(self, course_code: str, term: str) -> int:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                """
+                SELECT COALESCE(MAX(l.lecture_sequence), 0) AS max_sequence
+                FROM lectures l
+                JOIN courses c ON c.course_pk = l.course_pk
+                WHERE c.course_code = ? AND c.term = ?
+                """,
+                (course_code.upper(), term),
+            ).fetchone()
+            return int(row["max_sequence"] or 0) + 1
+        finally:
+            conn.close()
+
     def get_lecture(self, lecture_id: str) -> Lecture | None:
         conn = open_connection(self.db_path)
         try:
