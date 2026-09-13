@@ -55,6 +55,25 @@ class ResourceIngestionConfig:
 
 
 @dataclass(frozen=True)
+class VisualGroundingConfig:
+    render_pdf_dpi: int = 160
+    render_pptx_width_px: int = 1600
+    renderer_version: str = "stage55-v1"
+    ai_enabled_by_default: bool = False
+    ai_min_importance: str = "VISUAL_RELEVANT"
+    ai_provider: str = "openai"
+    ai_model: str = "gpt-5.6-terra"
+    api_key_env: str = "OPENAI_API_KEY"
+    timeout_sec: float = 180.0
+    max_retries: int = 2
+    image_detail: str = "high"
+    prompt_version: str = "stage55-visual-v1"
+    input_price_per_million_usd: float = 2.0
+    output_price_per_million_usd: float = 12.0
+    pricing_version: str = "2026-09-13"
+
+
+@dataclass(frozen=True)
 class TranscriptionConfig:
     provider: str = "openai"
     model: str = "gpt-transcribe"
@@ -74,6 +93,7 @@ class AppConfig:
     logging: LoggingConfig
     audio_processing: AudioProcessingConfig = field(default_factory=AudioProcessingConfig)
     resource_ingestion: ResourceIngestionConfig = field(default_factory=ResourceIngestionConfig)
+    visual_grounding: VisualGroundingConfig = field(default_factory=VisualGroundingConfig)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
 
 
@@ -119,6 +139,7 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
     logging_raw = raw.get("logging", {})
     audio_raw = raw.get("audio_processing", {})
     resource_raw = raw.get("resource_ingestion", {})
+    visual_raw = raw.get("visual_grounding", {})
     transcription_raw = raw.get("transcription", {})
 
     # app.yaml is expected under <project_root>/config/app.yaml.
@@ -166,6 +187,23 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             tabular_preview_rows=int(resource_raw.get("tabular_preview_rows", 50)),
             tabular_max_scan_rows=int(resource_raw.get("tabular_max_scan_rows", 100_000)),
             parser_version=str(resource_raw.get("parser_version", "stage5-v1")),
+        ),
+        visual_grounding=VisualGroundingConfig(
+            render_pdf_dpi=int(visual_raw.get("render_pdf_dpi", 160)),
+            render_pptx_width_px=int(visual_raw.get("render_pptx_width_px", 1600)),
+            renderer_version=str(visual_raw.get("renderer_version", "stage55-v1")),
+            ai_enabled_by_default=bool(visual_raw.get("ai_enabled_by_default", False)),
+            ai_min_importance=str(visual_raw.get("ai_min_importance", "VISUAL_RELEVANT")),
+            ai_provider=str(visual_raw.get("ai_provider", "openai")),
+            ai_model=str(visual_raw.get("ai_model", "gpt-5.6-terra")),
+            api_key_env=str(visual_raw.get("api_key_env", "OPENAI_API_KEY")),
+            timeout_sec=float(visual_raw.get("timeout_sec", 180.0)),
+            max_retries=int(visual_raw.get("max_retries", 2)),
+            image_detail=str(visual_raw.get("image_detail", "high")),
+            prompt_version=str(visual_raw.get("prompt_version", "stage55-visual-v1")),
+            input_price_per_million_usd=float(visual_raw.get("input_price_per_million_usd", 2.0)),
+            output_price_per_million_usd=float(visual_raw.get("output_price_per_million_usd", 12.0)),
+            pricing_version=str(visual_raw.get("pricing_version", "2026-09-13")),
         ),
         transcription=TranscriptionConfig(
             provider=str(transcription_raw.get("provider", "openai")),
@@ -255,7 +293,7 @@ def ensure_runtime_directories(config: AppConfig, courses: list[CourseConfig]) -
         (config.paths.data_dir / "transcripts" / level).mkdir(parents=True, exist_ok=True)
     (config.paths.data_dir / "jobs").mkdir(parents=True, exist_ok=True)
     (config.paths.data_dir / "evaluation").mkdir(parents=True, exist_ok=True)
-    for resource_level in ("source", "parsed", "manifests"):
+    for resource_level in ("source", "parsed", "manifests", "visuals", "visual_analysis", "visual_manifests"):
         (config.paths.data_dir / "resources" / resource_level).mkdir(parents=True, exist_ok=True)
 
     for course in courses:

@@ -190,3 +190,39 @@ class ResourceBlock:
     text: str
     metadata_json: str
     created_at: str
+
+
+@dataclass(frozen=True)
+class ResourceVisual:
+    visual_pk: str
+    version_pk: str
+    resource_pk: str
+    visual_id: str
+    ordinal: int
+    locator_json: str
+    image_path: str
+    image_sha256: str
+    width_px: int
+    height_px: int
+    importance: str
+    features_json: str
+    renderer: str
+    render_status: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class ResourceVisualAnalysis:
+    analysis_pk: str
+    visual_pk: str
+    provider: str
+    model: str
+    prompt_version: str
+    input_hash: str
+    output_json: str
+    output_path: str
+    input_tokens: int | None
+    output_tokens: int | None
+    estimated_cost: float
+    status: str
+    created_at: str

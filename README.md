@@ -70,3 +70,16 @@ DOCX paragraphs/tables and tabular previews retain provenance locators. External
 reference URLs are registered but **not fetched from the web** in Stage 5.
 
 See `APPLY_STAGE5.md` and `STAGE5_AUDIT.md` for the exact acceptance procedure.
+
+
+## Stage 5.5 — Visual Resource Grounding
+
+LectureVault can render PDF pages and PPTX slides into local PNG evidence, classify whether each page/slide is text-only or visually important, and optionally analyze selected visual evidence using a multimodal model.
+
+```bash
+lecturevault ground-visuals --course TSDA --term 2026F
+lecturevault list-visuals --resource-pk <RESOURCE_PK>
+lecturevault analyze-visuals --resource-pk <RESOURCE_PK> --min-importance VISUAL_CRITICAL --max-visuals 2
+```
+
+Multimodal analysis is intentionally opt-in. Original course files and rendered/analysis artifacts remain local; the selected rendered image is sent to the configured API only when `analyze-visuals` is explicitly run.

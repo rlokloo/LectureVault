@@ -29,6 +29,8 @@ from .models import (
     Resource,
     ResourceBlock,
     ResourceVersion,
+    ResourceVisual,
+    ResourceVisualAnalysis,
     TranscriptSegment,
 )
 
@@ -85,6 +87,14 @@ def _row_to_resource_version(row: sqlite3.Row) -> ResourceVersion:
 
 def _row_to_resource_block(row: sqlite3.Row) -> ResourceBlock:
     return ResourceBlock(**dict(row))
+
+
+def _row_to_resource_visual(row: sqlite3.Row) -> ResourceVisual:
+    return ResourceVisual(**dict(row))
+
+
+def _row_to_resource_visual_analysis(row: sqlite3.Row) -> ResourceVisualAnalysis:
+    return ResourceVisualAnalysis(**dict(row))
 
 
 def _row_to_transcript_segment(row: sqlite3.Row) -> TranscriptSegment:
@@ -1179,5 +1189,176 @@ class LectureVaultRepository:
                     (latest["version_pk"],),
                 ).fetchall()
             return [_row_to_resource_block(row) for row in rows]
+        finally:
+            conn.close()
+
+
+    def replace_resource_visuals(
+        self,
+        *,
+        version_pk: str,
+        resource_pk: str,
+        visuals: list[dict],
+    ) -> list[ResourceVisual]:
+        import json
+
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            conn.execute("DELETE FROM resource_visuals WHERE version_pk = ?", (version_pk,))
+            result: list[ResourceVisual] = []
+            for item in visuals:
+                visual_pk = new_pk("rvisual")
+                conn.execute(
+                    """
+                    INSERT INTO resource_visuals(
+                        visual_pk, version_pk, resource_pk, visual_id, ordinal, locator_json,
+                        image_path, image_sha256, width_px, height_px, importance,
+                        features_json, renderer, render_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        visual_pk, version_pk, resource_pk, str(item["visual_id"]), int(item["ordinal"]),
+                        json.dumps(item.get("locator") or {}, ensure_ascii=False, sort_keys=True, default=str),
+                        str(Path(item["image_path"]).resolve()), str(item["image_sha256"]),
+                        int(item["width_px"]), int(item["height_px"]), str(item["importance"]),
+                        json.dumps(item.get("features") or {}, ensure_ascii=False, sort_keys=True, default=str),
+                        str(item["renderer"]), str(item.get("render_status", "RENDERED")), now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM resource_visuals WHERE visual_pk = ?", (visual_pk,)).fetchone()
+                assert row is not None
+                result.append(_row_to_resource_visual(row))
+            return result
+
+    def list_resource_visuals(
+        self,
+        *,
+        resource_pk: str | None = None,
+        version_pk: str | None = None,
+    ) -> list[ResourceVisual]:
+        if not resource_pk and not version_pk:
+            raise ValueError("resource_pk or version_pk is required")
+        conn = open_connection(self.db_path)
+        try:
+            if version_pk:
+                rows = conn.execute(
+                    "SELECT * FROM resource_visuals WHERE version_pk = ? ORDER BY ordinal",
+                    (version_pk,),
+                ).fetchall()
+            else:
+                latest = conn.execute(
+                    "SELECT version_pk FROM resource_versions WHERE resource_pk = ? ORDER BY created_at DESC LIMIT 1",
+                    (resource_pk,),
+                ).fetchone()
+                if latest is None:
+                    return []
+                rows = conn.execute(
+                    "SELECT * FROM resource_visuals WHERE version_pk = ? ORDER BY ordinal",
+                    (latest["version_pk"],),
+                ).fetchall()
+            return [_row_to_resource_visual(row) for row in rows]
+        finally:
+            conn.close()
+
+    def get_resource_visual(self, visual_pk: str) -> ResourceVisual | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM resource_visuals WHERE visual_pk = ?",
+                (visual_pk,),
+            ).fetchone()
+            return _row_to_resource_visual(row) if row else None
+        finally:
+            conn.close()
+
+    def get_resource_visual_analysis(
+        self,
+        *,
+        visual_pk: str,
+        provider: str,
+        model: str,
+        prompt_version: str,
+        input_hash: str,
+    ) -> ResourceVisualAnalysis | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                """
+                SELECT * FROM resource_visual_analyses
+                WHERE visual_pk = ? AND provider = ? AND model = ?
+                  AND prompt_version = ? AND input_hash = ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (visual_pk, provider, model, prompt_version, input_hash),
+            ).fetchone()
+            return _row_to_resource_visual_analysis(row) if row else None
+        finally:
+            conn.close()
+
+    def create_resource_visual_analysis(
+        self,
+        *,
+        visual_pk: str,
+        provider: str,
+        model: str,
+        prompt_version: str,
+        input_hash: str,
+        output_json: str,
+        output_path: str | Path,
+        input_tokens: int | None,
+        output_tokens: int | None,
+        estimated_cost: float,
+        status: str = "COMPLETED",
+    ) -> ResourceVisualAnalysis:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            existing = conn.execute(
+                """
+                SELECT analysis_pk FROM resource_visual_analyses
+                WHERE visual_pk = ? AND provider = ? AND model = ?
+                  AND prompt_version = ? AND input_hash = ?
+                """,
+                (visual_pk, provider, model, prompt_version, input_hash),
+            ).fetchone()
+            if existing is None:
+                analysis_pk = new_pk("vanalysis")
+                conn.execute(
+                    """
+                    INSERT INTO resource_visual_analyses(
+                        analysis_pk, visual_pk, provider, model, prompt_version, input_hash,
+                        output_json, output_path, input_tokens, output_tokens, estimated_cost, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        analysis_pk, visual_pk, provider, model, prompt_version, input_hash,
+                        output_json, str(Path(output_path).resolve()), input_tokens, output_tokens, float(estimated_cost), status, now,
+                    ),
+                )
+            else:
+                analysis_pk = existing["analysis_pk"]
+                conn.execute(
+                    """
+                    UPDATE resource_visual_analyses
+                    SET output_json = ?, output_path = ?, input_tokens = ?, output_tokens = ?,
+                        estimated_cost = ?, status = ?
+                    WHERE analysis_pk = ?
+                    """,
+                    (output_json, str(Path(output_path).resolve()), input_tokens, output_tokens, float(estimated_cost), status, analysis_pk),
+                )
+            row = conn.execute(
+                "SELECT * FROM resource_visual_analyses WHERE analysis_pk = ?",
+                (analysis_pk,),
+            ).fetchone()
+            assert row is not None
+            return _row_to_resource_visual_analysis(row)
+
+    def list_resource_visual_analyses(self, visual_pk: str) -> list[ResourceVisualAnalysis]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM resource_visual_analyses WHERE visual_pk = ? ORDER BY created_at",
+                (visual_pk,),
+            ).fetchall()
+            return [_row_to_resource_visual_analysis(row) for row in rows]
         finally:
             conn.close()

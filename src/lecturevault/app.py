@@ -25,6 +25,8 @@ from lecturevault.recorder.recording_service import RecordingService
 from lecturevault.resources.processor import ResourceIngestionProcessor
 from lecturevault.stt.openai_transcribe import OpenAITranscribeBackend
 from lecturevault.stt.processor import TranscriptionProcessor
+from lecturevault.visual.processor import VisualGroundingProcessor
+from lecturevault.visual.analysis_processor import VisualAnalysisProcessor
 
 
 LOGGER = logging.getLogger(__name__)
@@ -475,6 +477,118 @@ def cmd_show_resource(args: argparse.Namespace) -> int:
         print(f"blocks_omitted={len(blocks) - args.max_blocks}")
     return 0
 
+def cmd_ground_visuals(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    courses = load_courses_config(args.courses)
+    processor = VisualGroundingProcessor(
+        app_config=app_config,
+        repository=repo,
+        courses=courses,
+    )
+    result = processor.ground(
+        course_code=args.course,
+        term=args.term,
+        resource_pk=args.resource_pk,
+        force=args.force,
+        fail_fast=args.fail_fast,
+    )
+    print(f"course={result.course_code}/{result.term}")
+    print(f"resource_count={result.resource_count}")
+    print(f"visual_count={result.visual_count}")
+    print(f"critical_count={result.critical_count}")
+    print(f"relevant_count={result.relevant_count}")
+    print(f"reused_count={result.reused_count}")
+    print(f"failed_count={result.failed_count}")
+    print(f"manifest_path={result.manifest_path}")
+    for item in result.items:
+        warnings = ";".join(item.warnings) if item.warnings else ""
+        print(
+            f"visual_resource={item.resource_type}|{item.display_name}|status={item.status}|"
+            f"visuals={item.visual_count}|critical={item.critical_count}|relevant={item.relevant_count}|"
+            f"reused={str(item.reused).lower()}|renderer={item.renderer or ''}|"
+            f"resource_pk={item.resource_pk}|warnings={warnings}"
+        )
+    return 0 if result.failed_count == 0 else 2
+
+
+def cmd_list_visuals(args: argparse.Namespace) -> int:
+    import json
+
+    _, _, repo = bootstrap(args.config, args.courses)
+    resource = repo.get_resource(args.resource_pk)
+    if resource is None:
+        raise KeyError(f"Resource not found: {args.resource_pk}")
+    visuals = repo.list_resource_visuals(resource_pk=args.resource_pk)
+    if not visuals:
+        print("No rendered visuals registered.")
+        return 0
+    print("VISUAL_PK\tVISUAL_ID\tIMPORTANCE\tSIZE\tLOCATOR\tIMAGE")
+    for item in visuals:
+        locator = json.loads(item.locator_json)
+        print(
+            f"{item.visual_pk}\t{item.visual_id}\t{item.importance}\t"
+            f"{item.width_px}x{item.height_px}\t"
+            f"{json.dumps(locator, ensure_ascii=False, sort_keys=True)}\t{item.image_path}"
+        )
+    return 0
+
+
+def cmd_analyze_visuals(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    processor = VisualAnalysisProcessor(app_config=load_app_config(args.config), repository=repo)
+    results = processor.analyze_resource(
+        resource_pk=args.resource_pk,
+        min_importance=args.min_importance,
+        force=args.force,
+        max_visuals=args.max_visuals,
+    )
+    print(f"resource_pk={args.resource_pk}")
+    print(f"analysis_count={len(results)}")
+    print(f"reused_count={sum(item.reused for item in results)}")
+    print(f"recorded_estimated_cost_usd={sum(item.estimated_cost_usd for item in results):.6f}")
+    print(f"new_estimated_cost_usd={sum(item.estimated_cost_usd for item in results if not item.reused):.6f}")
+    for item in results:
+        summary = " ".join(str(item.output.get("summary", "")).split())
+        if len(summary) > args.preview_chars:
+            summary = summary[: args.preview_chars - 1] + "…"
+        print(
+            f"analysis={item.visual_id}|model={item.model}|reused={str(item.reused).lower()}|"
+            f"cost_usd={item.estimated_cost_usd:.6f}|summary={summary}"
+        )
+    return 0
+
+
+def cmd_show_visual(args: argparse.Namespace) -> int:
+    import json
+
+    _, _, repo = bootstrap(args.config, args.courses)
+    visual = repo.get_resource_visual(args.visual_pk)
+    if visual is None:
+        raise KeyError(f"Visual not found: {args.visual_pk}")
+    print(f"visual_pk={visual.visual_pk}")
+    print(f"resource_pk={visual.resource_pk}")
+    print(f"visual_id={visual.visual_id}")
+    print(f"locator={visual.locator_json}")
+    print(f"importance={visual.importance}")
+    print(f"renderer={visual.renderer}")
+    print(f"image_path={visual.image_path}")
+    print(f"image_sha256={visual.image_sha256}")
+    print(f"size={visual.width_px}x{visual.height_px}")
+    print(f"features={visual.features_json}")
+    analyses = repo.list_resource_visual_analyses(visual.visual_pk)
+    print(f"analysis_count={len(analyses)}")
+    for analysis in analyses:
+        payload = json.loads(analysis.output_json)
+        summary = " ".join(str(payload.get("summary", "")).split())
+        if len(summary) > args.preview_chars:
+            summary = summary[: args.preview_chars - 1] + "…"
+        print(
+            f"analysis={analysis.analysis_pk}|provider={analysis.provider}|model={analysis.model}|"
+            f"status={analysis.status}|cost_usd={analysis.estimated_cost:.6f}|summary={summary}"
+        )
+    return 0
+
+
 def cmd_show_lecture(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -657,6 +771,41 @@ def build_parser() -> argparse.ArgumentParser:
     show_resource.add_argument("--max-blocks", type=int, default=8)
     show_resource.add_argument("--preview-chars", type=int, default=180)
     show_resource.set_defaults(func=cmd_show_resource)
+
+    ground_visuals = sub.add_parser(
+        "ground-visuals",
+        help="Render PDF/PPTX pages/slides and classify visual importance (Stage 5.5A)",
+    )
+    ground_visuals.add_argument("--course", required=True)
+    ground_visuals.add_argument("--term", required=True)
+    ground_visuals.add_argument("--resource-pk", help="Limit rendering to one resource")
+    ground_visuals.add_argument("--force", action="store_true", help="Re-render existing visuals")
+    ground_visuals.add_argument("--fail-fast", action="store_true")
+    ground_visuals.set_defaults(func=cmd_ground_visuals)
+
+    list_visuals = sub.add_parser("list-visuals", help="List rendered visuals for one resource")
+    list_visuals.add_argument("--resource-pk", required=True)
+    list_visuals.set_defaults(func=cmd_list_visuals)
+
+    analyze_visuals = sub.add_parser(
+        "analyze-visuals",
+        help="Run multimodal AI only on selected rendered visuals (Stage 5.5B)",
+    )
+    analyze_visuals.add_argument("--resource-pk", required=True)
+    analyze_visuals.add_argument(
+        "--min-importance",
+        default="VISUAL_RELEVANT",
+        choices=["TEXT_ONLY", "TEXT_HEAVY", "VISUAL_RELEVANT", "VISUAL_CRITICAL"],
+    )
+    analyze_visuals.add_argument("--max-visuals", type=int)
+    analyze_visuals.add_argument("--force", action="store_true")
+    analyze_visuals.add_argument("--preview-chars", type=int, default=160)
+    analyze_visuals.set_defaults(func=cmd_analyze_visuals)
+
+    show_visual = sub.add_parser("show-visual", help="Show one rendered visual and AI analyses")
+    show_visual.add_argument("--visual-pk", required=True)
+    show_visual.add_argument("--preview-chars", type=int, default=220)
+    show_visual.set_defaults(func=cmd_show_visual)
 
     show = sub.add_parser("show-lecture", help="Show lecture recording/job/marker status")
     show.add_argument("--lecture-id", required=True)

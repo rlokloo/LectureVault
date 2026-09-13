@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 SCHEMA_SQL = """
@@ -123,6 +123,42 @@ CREATE TABLE IF NOT EXISTS resource_blocks (
     metadata_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     UNIQUE(version_pk, block_id)
+);
+
+CREATE TABLE IF NOT EXISTS resource_visuals (
+    visual_pk TEXT PRIMARY KEY,
+    version_pk TEXT NOT NULL REFERENCES resource_versions(version_pk) ON DELETE CASCADE,
+    resource_pk TEXT NOT NULL REFERENCES resources(resource_pk) ON DELETE CASCADE,
+    visual_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    locator_json TEXT NOT NULL,
+    image_path TEXT NOT NULL,
+    image_sha256 TEXT NOT NULL,
+    width_px INTEGER NOT NULL CHECK (width_px > 0),
+    height_px INTEGER NOT NULL CHECK (height_px > 0),
+    importance TEXT NOT NULL,
+    features_json TEXT NOT NULL,
+    renderer TEXT NOT NULL,
+    render_status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(version_pk, visual_id)
+);
+
+CREATE TABLE IF NOT EXISTS resource_visual_analyses (
+    analysis_pk TEXT PRIMARY KEY,
+    visual_pk TEXT NOT NULL REFERENCES resource_visuals(visual_pk) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    output_json TEXT NOT NULL,
+    output_path TEXT NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    estimated_cost REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(visual_pk, provider, model, prompt_version, input_hash)
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -273,6 +309,12 @@ CREATE INDEX IF NOT EXISTS idx_resource_blocks_resource_ordinal
     ON resource_blocks(resource_pk, ordinal);
 CREATE INDEX IF NOT EXISTS idx_resource_blocks_version_ordinal
     ON resource_blocks(version_pk, ordinal);
+CREATE INDEX IF NOT EXISTS idx_resource_visuals_version_ordinal
+    ON resource_visuals(version_pk, ordinal);
+CREATE INDEX IF NOT EXISTS idx_resource_visuals_importance
+    ON resource_visuals(resource_pk, importance);
+CREATE INDEX IF NOT EXISTS idx_resource_visual_analyses_visual
+    ON resource_visual_analyses(visual_pk, created_at);
 CREATE INDEX IF NOT EXISTS idx_segments_lecture_level
     ON transcript_segments(lecture_pk, transcript_level);
 CREATE INDEX IF NOT EXISTS idx_ambiguities_lecture_status
