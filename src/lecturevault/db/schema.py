@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 SCHEMA_SQL = """
@@ -57,6 +57,20 @@ CREATE TABLE IF NOT EXISTS recordings (
     sha256 TEXT,
     quality_status TEXT,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recording_sources (
+    source_pk TEXT PRIMARY KEY,
+    recording_pk TEXT NOT NULL UNIQUE REFERENCES recordings(recording_pk) ON DELETE CASCADE,
+    lecture_pk TEXT NOT NULL UNIQUE REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    source_type TEXT NOT NULL,
+    original_path TEXT NOT NULL,
+    preserved_path TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    original_format TEXT NOT NULL,
+    original_file_size INTEGER NOT NULL CHECK (original_file_size >= 0),
+    source_sha256 TEXT NOT NULL UNIQUE,
+    imported_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS markers (
@@ -209,6 +223,10 @@ CREATE TABLE IF NOT EXISTS cost_usage (
     created_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_recording_sources_lecture
+    ON recording_sources(lecture_pk);
+CREATE INDEX IF NOT EXISTS idx_recording_sources_hash
+    ON recording_sources(source_sha256);
 CREATE INDEX IF NOT EXISTS idx_lectures_course_date
     ON lectures(course_pk, lecture_date);
 CREATE INDEX IF NOT EXISTS idx_jobs_lecture_state

@@ -16,7 +16,7 @@ from lecturevault.pipeline.states import (
 )
 
 from .connection import open_connection, transaction
-from .models import Artifact, Course, Job, Lecture, Marker, Recording
+from .models import Artifact, Course, Job, Lecture, Marker, Recording, RecordingSource
 
 
 def utc_now_iso() -> str:
@@ -51,6 +51,10 @@ def _row_to_artifact(row: sqlite3.Row) -> Artifact:
 
 def _row_to_recording(row: sqlite3.Row) -> Recording:
     return Recording(**dict(row))
+
+
+def _row_to_recording_source(row: sqlite3.Row) -> RecordingSource:
+    return RecordingSource(**dict(row))
 
 
 def _row_to_marker(row: sqlite3.Row) -> Marker:
@@ -499,6 +503,111 @@ class LectureVaultRepository:
             return _row_to_recording(row) if row else None
         finally:
             conn.close()
+
+    def get_lecture_by_pk(self, lecture_pk: str) -> Lecture | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM lectures WHERE lecture_pk = ?", (lecture_pk,)
+            ).fetchone()
+            return _row_to_lecture(row) if row else None
+        finally:
+            conn.close()
+
+    def get_recording_source_for_lecture(self, lecture_pk: str) -> RecordingSource | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM recording_sources WHERE lecture_pk = ?",
+                (lecture_pk,),
+            ).fetchone()
+            return _row_to_recording_source(row) if row else None
+        finally:
+            conn.close()
+
+    def find_recording_source_by_hash(self, source_sha256: str) -> RecordingSource | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM recording_sources WHERE source_sha256 = ?",
+                (source_sha256.lower(),),
+            ).fetchone()
+            return _row_to_recording_source(row) if row else None
+        finally:
+            conn.close()
+
+    def register_recording_source(
+        self,
+        *,
+        recording_pk: str,
+        lecture_pk: str,
+        source_type: str,
+        original_path: str | Path,
+        preserved_path: str | Path,
+        original_name: str,
+        original_format: str,
+        original_file_size: int,
+        source_sha256: str,
+    ) -> RecordingSource:
+        now = utc_now_iso()
+        source_pk = new_pk("source")
+        with transaction(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO recording_sources(
+                    source_pk, recording_pk, lecture_pk, source_type,
+                    original_path, preserved_path, original_name, original_format,
+                    original_file_size, source_sha256, imported_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    source_pk,
+                    recording_pk,
+                    lecture_pk,
+                    source_type,
+                    str(Path(original_path).resolve()),
+                    str(Path(preserved_path).resolve()),
+                    original_name,
+                    original_format.lower(),
+                    int(original_file_size),
+                    source_sha256.lower(),
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM recording_sources WHERE source_pk = ?",
+                (source_pk,),
+            ).fetchone()
+            assert row is not None
+            return _row_to_recording_source(row)
+
+    def delete_lecture_if_unrecorded(self, lecture_pk: str) -> bool:
+        """Delete a newly-created lecture only when no finalized recording exists."""
+        with transaction(self.db_path) as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) AS n FROM recordings WHERE lecture_pk = ?",
+                (lecture_pk,),
+            ).fetchone()
+            if count is None or int(count["n"]) != 0:
+                return False
+            cursor = conn.execute(
+                "DELETE FROM lectures WHERE lecture_pk = ?",
+                (lecture_pk,),
+            )
+            return cursor.rowcount > 0
+
+    def delete_lecture(self, lecture_pk: str) -> bool:
+        """Delete a lecture and cascade-owned runtime rows.
+
+        This is intended for services that created a lecture in the same operation and
+        must roll that operation back before it becomes user-visible.
+        """
+        with transaction(self.db_path) as conn:
+            cursor = conn.execute(
+                "DELETE FROM lectures WHERE lecture_pk = ?",
+                (lecture_pk,),
+            )
+            return cursor.rowcount > 0
 
     def update_recording_quality_status(
         self,

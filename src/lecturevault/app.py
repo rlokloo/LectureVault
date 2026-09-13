@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import csv
 from datetime import date
+from pathlib import Path
 import logging
 import sys
 import time
 
+from lecturevault.audio.importer import ExternalAudioImporter
 from lecturevault.audio.processor import AudioProcessor
 from lecturevault.config import (
     ensure_runtime_directories,
@@ -233,6 +236,87 @@ def cmd_process_audio(args: argparse.Namespace) -> int:
     return 0
 
 
+def _build_audio_importer(app_config, repo) -> ExternalAudioImporter:
+    processor = AudioProcessor(app_config=app_config, repository=repo)
+    return ExternalAudioImporter(
+        app_config=app_config,
+        repository=repo,
+        audio_processor=processor,
+    )
+
+
+def _print_import_result(result) -> None:
+    print(f"lecture_id={result.lecture.lecture_id}")
+    print(f"job_state={result.job.state}")
+    print(f"source_type={result.recording_source.source_type}")
+    print(f"source_format={result.source_format}")
+    print(f"source_sha256={result.source_sha256}")
+    print(f"source_copy_path={result.source_copy_path}")
+    print(f"master_audio_path={result.master_audio_path}")
+    if result.audio_processing is not None:
+        print(f"quality_status={result.audio_processing.quality.status}")
+        print(f"speech_ratio={result.audio_processing.vad.speech_ratio:.6f}")
+        print(f"chunk_count={len(result.audio_processing.chunks.chunks)}")
+    if result.processing_error:
+        print(f"processing_error={result.processing_error}")
+
+
+def cmd_import_audio(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    importer = _build_audio_importer(app_config, repo)
+    result = importer.import_audio(
+        source_path=args.file,
+        course_code=args.course,
+        term=args.term,
+        lecture_sequence=args.sequence,
+        lecture_date=date.fromisoformat(args.date),
+        process_audio=not args.no_process_audio,
+    )
+    _print_import_result(result)
+    return 0
+
+
+def cmd_import_audio_batch(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    importer = _build_audio_importer(app_config, repo)
+    manifest_path = Path(args.manifest).expanduser().resolve()
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Batch manifest not found: {manifest_path}")
+
+    successes = 0
+    failures = 0
+    with manifest_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        required = {"file", "course", "term", "date", "sequence"}
+        missing = required - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(
+                "Batch manifest missing columns: " + ", ".join(sorted(missing))
+            )
+        for row_number, row in enumerate(reader, start=2):
+            try:
+                raw_path = Path(row["file"]).expanduser()
+                source_path = (manifest_path.parent / raw_path).resolve() if not raw_path.is_absolute() else raw_path.resolve()
+                result = importer.import_audio(
+                    source_path=source_path,
+                    course_code=row["course"],
+                    term=row["term"],
+                    lecture_sequence=int(row["sequence"]),
+                    lecture_date=date.fromisoformat(row["date"]),
+                    process_audio=not args.no_process_audio,
+                )
+                successes += 1
+                print(f"row={row_number} status=IMPORTED lecture_id={result.lecture.lecture_id} file={source_path}")
+            except Exception as exc:
+                failures += 1
+                print(f"row={row_number} status=FAILED file={row.get('file', '')} error={exc}", file=sys.stderr)
+                if not args.continue_on_error:
+                    raise
+    print(f"batch_imported={successes}")
+    print(f"batch_failed={failures}")
+    return 0 if failures == 0 else 2
+
+
 def cmd_show_lecture(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -255,6 +339,14 @@ def cmd_show_lecture(args: argparse.Namespace) -> int:
         print(f"recording_duration_sec={recording.duration_sec}")
         print(f"recording_sha256={recording.sha256}")
         print(f"recording_quality_status={recording.quality_status}")
+        source = repo.get_recording_source_for_lecture(lecture.lecture_pk)
+        if source is not None:
+            print(f"recording_source={source.source_type}")
+            print(f"recording_source_format={source.original_format}")
+            print(f"recording_source_sha256={source.source_sha256}")
+            print(f"recording_source_preserved_path={source.preserved_path}")
+        else:
+            print("recording_source=RECORDER")
     else:
         print("recording_path=None")
     print(f"marker_count={len(markers)}")
@@ -322,6 +414,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Create the deterministic chunk plan without writing chunk WAV files",
     )
     process_audio.set_defaults(func=cmd_process_audio)
+
+    import_audio = sub.add_parser(
+        "import-audio",
+        help="Import an existing recording, preserve the source, and create canonical WAV",
+    )
+    import_audio.add_argument("--file", required=True, help="Existing .wav/.m4a/.mp3/.aac/.flac/.mp4")
+    import_audio.add_argument("--course", required=True)
+    import_audio.add_argument("--term", required=True)
+    import_audio.add_argument("--sequence", type=int, required=True)
+    import_audio.add_argument("--date", required=True, help="YYYY-MM-DD")
+    import_audio.add_argument(
+        "--no-process-audio",
+        action="store_true",
+        help="Stop at RECORDED instead of automatically running Stage 3",
+    )
+    import_audio.set_defaults(func=cmd_import_audio)
+
+    import_batch = sub.add_parser(
+        "import-audio-batch",
+        help="Import recordings from CSV columns file,course,term,date,sequence",
+    )
+    import_batch.add_argument("--manifest", required=True)
+    import_batch.add_argument("--continue-on-error", action="store_true")
+    import_batch.add_argument("--no-process-audio", action="store_true")
+    import_batch.set_defaults(func=cmd_import_audio_batch)
 
     show = sub.add_parser("show-lecture", help="Show lecture recording/job/marker status")
     show.add_argument("--lecture-id", required=True)

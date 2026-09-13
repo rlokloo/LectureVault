@@ -80,6 +80,21 @@ class Recording:
 
 
 @dataclass(frozen=True)
+class RecordingSource:
+    source_pk: str
+    recording_pk: str
+    lecture_pk: str
+    source_type: str
+    original_path: str
+    preserved_path: str
+    original_name: str
+    original_format: str
+    original_file_size: int
+    source_sha256: str
+    imported_at: str
+
+
+@dataclass(frozen=True)
 class Marker:
     marker_pk: str
     lecture_pk: str

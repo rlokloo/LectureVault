@@ -197,6 +197,8 @@ def ensure_runtime_directories(config: AppConfig, courses: list[CourseConfig]) -
     (config.paths.data_dir / "audio" / "master").mkdir(parents=True, exist_ok=True)
     (config.paths.data_dir / "audio" / "temp").mkdir(parents=True, exist_ok=True)
     (config.paths.data_dir / "audio" / "processing").mkdir(parents=True, exist_ok=True)
+    (config.paths.data_dir / "audio" / "source").mkdir(parents=True, exist_ok=True)
+    (config.paths.data_dir / "audio" / "import_temp").mkdir(parents=True, exist_ok=True)
     for level in ("raw", "reviewed", "normalized"):
         (config.paths.data_dir / "transcripts" / level).mkdir(parents=True, exist_ok=True)
     (config.paths.data_dir / "jobs").mkdir(parents=True, exist_ok=True)

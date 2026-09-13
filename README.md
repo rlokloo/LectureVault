@@ -1,8 +1,16 @@
-# LectureVault — Stage 1 Recorder Core
+# LectureVault
 
-Stage 1 extends the Stage 0 foundation with a real Windows microphone recording
-engine. The GUI is deliberately deferred to Stage 2 so the recorder can be
-validated independently first.
+LectureVault is a local-first bilingual AI lecture knowledge management system.
+The current implementation baseline is **Stage 3.5 / package version 0.5.0**.
+
+Implemented:
+
+- Stage 0: configuration, SQLite, lecture identity, job state machine;
+- Stage 1: Windows microphone recorder core and Lecture Markers;
+- Stage 2: PySide6 Recorder GUI and microphone preflight;
+- Stage 3: deterministic audio validation, quality analysis, VAD and chunking;
+- Stage 3.5: existing audio import, immutable source preservation, canonical WAV
+  normalization, duplicate detection and optional automatic Stage 3 processing.
 
 ## Runtime baseline
 
@@ -10,26 +18,16 @@ validated independently first.
 - Git Bash
 - Python 3.11
 - SQLite
-- `sounddevice` / PortAudio for microphone input
-- mono PCM16 WAV as the immutable Stage 1 master audio
+- Obsidian integration: later stage
+- initial AI/STT integration: Stage 4+
 
-## Setup in Git Bash
+## Setup / update
 
 ```bash
-py -3.11 -m venv .venv
+cd /c/Users/kimjy/Desktop/LectureVault
 source .venv/Scripts/activate
-
-python -m pip install --upgrade pip
 pip install -e ".[dev]"
-```
-
-If upgrading an existing Stage 0 working directory, activate its `.venv` and run
-`pip install -e ".[dev]"` again so the Stage 1 audio dependency is installed.
-
-## Automated tests
-
-```bash
-pytest
+pytest -ra
 ```
 
 ## Initialize
@@ -38,98 +36,25 @@ pytest
 lecturevault init
 ```
 
-## List input devices
+## Recorder GUI
 
 ```bash
-lecturevault list-input-devices
+lecturevault gui
 ```
 
-A `*` in the `DEFAULT` column marks the default input device.
-
-## Short microphone smoke test
-
-Stage 0 already created this test lecture in the original workspace:
-
-```text
-TSDA-2026F-20260909-L04
-```
-
-If the Stage 1 folder uses a new empty database, create it again first:
+## Import an existing recording
 
 ```bash
-lecturevault create-lecture \
+lecturevault import-audio \
+  --file "/path/to/recording.m4a" \
   --course TSDA \
   --term 2026F \
-  --sequence 4 \
-  --date 2026-09-09
+  --sequence 1 \
+  --date 2026-09-03
 ```
 
-Then record 10 seconds:
+The original file is left untouched. LectureVault stores an immutable source
+copy and a normalized PCM16/mono/48 kHz WAV master, then runs Stage 3 by default.
 
-```bash
-lecturevault record \
-  --lecture-id TSDA-2026F-20260909-L04 \
-  --device default \
-  --duration 10
-```
-
-Expected terminal output includes:
-
-```text
-format=WAV/PCM16
-recording_path=...
-duration_sec=...
-sha256=...
-job_state=RECORDED
-```
-
-Inspect the persisted state:
-
-```bash
-lecturevault show-lecture \
-  --lecture-id TSDA-2026F-20260909-L04
-```
-
-The master WAV is stored under:
-
-```text
-data/audio/master/
-```
-
-## Interactive recorder test
-
-Use a fresh lecture whose job is still `CREATED`:
-
-```bash
-lecturevault record \
-  --lecture-id <LECTURE_ID> \
-  --device default
-```
-
-Commands while recording:
-
-```text
-p  pause
-r  resume
-i  IMPORTANT marker
-u  UNCLEAR marker
-e  EXAM marker
-s  stop and safely finalize
-```
-
-Marker timestamps are based on captured audio position, not wall-clock time, so
-paused time is excluded.
-
-## Why Stage 1 uses WAV
-
-Stage 1 prioritizes recording integrity and deterministic validation. Completed
-PCM16 WAV files are kept as immutable source/master audio. Stage 3 may generate
-compressed AAC/M4A processing or archival derivatives, but it must not destroy
-or silently replace this source recording.
-
-## Out of scope until later stages
-
-- Stage 2: PySide6 GUI recorder
-- Stage 3: audio quality gate, VAD, chunking
-- Stage 4: GPT-Transcribe
-- later: ambiguity resolver, grounded generation, verification, Obsidian
+See `APPLY_STAGE35.md` and `STAGE35_AUDIT.md` for the exact contract and test
+procedure.

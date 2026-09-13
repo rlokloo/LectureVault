@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date
 import sys
 
+from lecturevault.audio.importer import ExternalAudioImporter, ExternalAudioImportResult
 from lecturevault.audio.processor import AudioProcessor, AudioProcessingResult
 from lecturevault.config import AppConfig, CourseConfig
 from lecturevault.db.repository import LectureVaultRepository
@@ -19,6 +20,7 @@ try:
         QCheckBox,
         QComboBox,
         QDateEdit,
+        QFileDialog,
         QFormLayout,
         QGridLayout,
         QGroupBox,
@@ -37,6 +39,46 @@ except ImportError as exc:  # pragma: no cover - runtime dependency path
         "PySide6 is required for the Stage 2 GUI. Run `pip install -e \".[dev]\"`."
     ) from exc
 
+
+
+class AudioImportThread(QThread):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        importer: ExternalAudioImporter,
+        source_path: str,
+        course_code: str,
+        term: str,
+        lecture_sequence: int,
+        lecture_date: date,
+        process_audio: bool,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.importer = importer
+        self.source_path = source_path
+        self.course_code = course_code
+        self.term = term
+        self.lecture_sequence = lecture_sequence
+        self.lecture_date = lecture_date
+        self.process_audio = process_audio
+
+    def run(self) -> None:
+        try:
+            result = self.importer.import_audio(
+                source_path=self.source_path,
+                course_code=self.course_code,
+                term=self.term,
+                lecture_sequence=self.lecture_sequence,
+                lecture_date=self.lecture_date,
+                process_audio=self.process_audio,
+            )
+            self.succeeded.emit(result)
+        except Exception as exc:  # pragma: no cover - hardware/UI path
+            self.failed.emit(str(exc))
 
 
 class AudioProcessingThread(QThread):
@@ -70,14 +112,17 @@ class RecorderWindow(QMainWindow):
         controller: RecorderController,
         courses: list[CourseConfig],
         audio_processor: AudioProcessor | None = None,
+        audio_importer: ExternalAudioImporter | None = None,
     ) -> None:
         super().__init__()
         self.controller = controller
         self.courses = courses
         self.audio_processor = audio_processor
+        self.audio_importer = audio_importer
         self._probes: dict[int, DeviceProbeResult] = {}
         self._paused = False
         self._processing_thread: AudioProcessingThread | None = None
+        self._import_thread: AudioImportThread | None = None
 
         self.setWindowTitle("LectureVault Recorder")
         self.setMinimumWidth(680)
@@ -131,6 +176,14 @@ class RecorderWindow(QMainWindow):
             "Run validation, quality analysis, VAD, and chunking after the WAV is finalized."
         )
         setup_form.addRow("Pipeline", self.auto_process_checkbox)
+
+        self.import_audio_button = QPushButton("Import Existing Recording…")
+        self.import_audio_button.setEnabled(audio_importer is not None)
+        self.import_audio_button.setToolTip(
+            "Preserve an existing Windows Recorder/audio file and normalize it into LectureVault."
+        )
+        self.import_audio_button.clicked.connect(self.import_existing_audio)
+        setup_form.addRow("Existing audio", self.import_audio_button)
         layout.addWidget(setup_group)
 
         monitor_group = QGroupBox("Recording")
@@ -397,6 +450,7 @@ class RecorderWindow(QMainWindow):
             self.device_combo.setEnabled(False)
             self.refresh_devices_button.setEnabled(False)
             self.start_button.setEnabled(False)
+            self.import_audio_button.setEnabled(False)
             self.auto_process_checkbox.setEnabled(False)
         else:
             self.course_combo.setEnabled(True)
@@ -405,6 +459,7 @@ class RecorderWindow(QMainWindow):
             self.device_combo.setEnabled(True)
             self.refresh_devices_button.setEnabled(True)
             self.auto_process_checkbox.setEnabled(self.audio_processor is not None)
+            self.import_audio_button.setEnabled(self.audio_importer is not None)
             self._set_recording_controls(active=False)
 
     def _audio_processing_succeeded(self, result: AudioProcessingResult) -> None:
@@ -430,6 +485,72 @@ class RecorderWindow(QMainWindow):
             self._processing_thread.deleteLater()
         self._processing_thread = None
 
+    def import_existing_audio(self) -> None:
+        if self.audio_importer is None:
+            return
+        if self.controller.is_active:
+            QMessageBox.warning(self, "Recording active", "Stop the current recording before importing audio.")
+            return
+        source_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Existing Recording",
+            "",
+            "Audio files (*.wav *.m4a *.mp3 *.aac *.flac *.mp4);;All files (*)",
+        )
+        if not source_path:
+            return
+        try:
+            course_code, term = self._selected_course()
+            qdate = self.date_edit.date()
+            lecture_date = date(qdate.year(), qdate.month(), qdate.day())
+            self._set_processing_controls(True)
+            self.last_event_label.setText(f"Importing {source_path}...")
+            self.statusBar().showMessage("Stage 3.5 external audio import")
+            thread = AudioImportThread(
+                importer=self.audio_importer,
+                source_path=source_path,
+                course_code=course_code,
+                term=term,
+                lecture_sequence=self.sequence_spin.value(),
+                lecture_date=lecture_date,
+                process_audio=self.auto_process_checkbox.isChecked(),
+                parent=self,
+            )
+            thread.succeeded.connect(self._audio_import_succeeded)
+            thread.failed.connect(self._audio_import_failed)
+            thread.finished.connect(self._audio_import_finished)
+            self._import_thread = thread
+            thread.start()
+        except Exception as exc:
+            self._set_processing_controls(False)
+            QMessageBox.critical(self, "Import could not start", str(exc))
+
+    def _audio_import_succeeded(self, result: ExternalAudioImportResult) -> None:
+        processing = result.audio_processing
+        extra = ""
+        if processing is not None:
+            extra = f" · quality={processing.quality.status} · chunks={len(processing.chunks.chunks)}"
+        if result.processing_error:
+            extra += f" · Stage 3 needs retry: {result.processing_error}"
+        self.last_event_label.setText(
+            f"Imported {result.lecture.lecture_id} from {result.source_format.upper()}{extra}"
+        )
+        self.statusBar().showMessage(
+            "External audio import complete" if not result.processing_error else "Import complete; Stage 3 processing needs attention"
+        )
+        self._refresh_sequence()
+
+    def _audio_import_failed(self, message: str) -> None:
+        self.last_event_label.setText("External audio import failed; original source was not modified.")
+        self.statusBar().showMessage("External audio import failed")
+        QMessageBox.critical(self, "Audio import failed", message)
+
+    def _audio_import_finished(self) -> None:
+        self._set_processing_controls(False)
+        if self._import_thread is not None:
+            self._import_thread.deleteLater()
+        self._import_thread = None
+
     def _update_live_metrics(self) -> None:
         if not self.controller.is_active:
             return
@@ -437,6 +558,14 @@ class RecorderWindow(QMainWindow):
         self.input_meter.setValue(int(round(self.controller.input_level * 100)))
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API name
+        if self._import_thread is not None and self._import_thread.isRunning():
+            QMessageBox.information(
+                self,
+                "Audio import is active",
+                "Wait for the external audio import to finish before closing LectureVault.",
+            )
+            event.ignore()
+            return
         if self._processing_thread is not None and self._processing_thread.isRunning():
             QMessageBox.information(
                 self,
@@ -486,10 +615,16 @@ def run_recorder_gui(
         repository=repository,
     )
     audio_processor = AudioProcessor(app_config=app_config, repository=repository)
+    audio_importer = ExternalAudioImporter(
+        app_config=app_config,
+        repository=repository,
+        audio_processor=audio_processor,
+    )
     window = RecorderWindow(
         controller=controller,
         courses=courses,
         audio_processor=audio_processor,
+        audio_importer=audio_importer,
     )
     window.show()
     return int(app.exec())
