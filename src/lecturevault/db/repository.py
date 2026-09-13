@@ -26,6 +26,9 @@ from .models import (
     ModelRun,
     Recording,
     RecordingSource,
+    Resource,
+    ResourceBlock,
+    ResourceVersion,
     TranscriptSegment,
 )
 
@@ -70,6 +73,18 @@ def _row_to_recording_source(row: sqlite3.Row) -> RecordingSource:
 
 def _row_to_marker(row: sqlite3.Row) -> Marker:
     return Marker(**dict(row))
+
+
+def _row_to_resource(row: sqlite3.Row) -> Resource:
+    return Resource(**dict(row))
+
+
+def _row_to_resource_version(row: sqlite3.Row) -> ResourceVersion:
+    return ResourceVersion(**dict(row))
+
+
+def _row_to_resource_block(row: sqlite3.Row) -> ResourceBlock:
+    return ResourceBlock(**dict(row))
 
 
 def _row_to_transcript_segment(row: sqlite3.Row) -> TranscriptSegment:
@@ -937,5 +952,232 @@ class LectureVaultRepository:
                 (course_pk,),
             ).fetchone()
             return _row_to_course(row) if row else None
+        finally:
+            conn.close()
+
+
+    def ensure_resource(
+        self,
+        *,
+        course_pk: str,
+        resource_type: str,
+        file_path_or_url: str,
+        file_name: str | None,
+        mime_type: str | None,
+        sha256: str | None,
+        parse_status: str = "DISCOVERED",
+    ) -> Resource:
+        now = utc_now_iso()
+        normalized = str(file_path_or_url)
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM resources WHERE course_pk = ? AND file_path_or_url = ? ORDER BY created_at LIMIT 1",
+                (course_pk, normalized),
+            ).fetchone()
+            if row is None:
+                resource_pk = new_pk("resource")
+                conn.execute(
+                    """
+                    INSERT INTO resources(
+                        resource_pk, course_pk, resource_type, file_path_or_url, file_name,
+                        mime_type, sha256, parse_status, indexed_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    """,
+                    (resource_pk, course_pk, resource_type, normalized, file_name, mime_type, sha256, parse_status, now),
+                )
+                row = conn.execute("SELECT * FROM resources WHERE resource_pk = ?", (resource_pk,)).fetchone()
+            else:
+                conn.execute(
+                    """
+                    UPDATE resources
+                    SET resource_type = ?, file_name = ?, mime_type = ?, sha256 = ?, parse_status = ?
+                    WHERE resource_pk = ?
+                    """,
+                    (resource_type, file_name, mime_type, sha256, parse_status, row["resource_pk"]),
+                )
+                row = conn.execute("SELECT * FROM resources WHERE resource_pk = ?", (row["resource_pk"],)).fetchone()
+            assert row is not None
+            return _row_to_resource(row)
+
+    def update_resource_status(
+        self,
+        resource_pk: str,
+        *,
+        sha256: str | None,
+        parse_status: str,
+        indexed_at: str | None = None,
+    ) -> Resource:
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM resources WHERE resource_pk = ?", (resource_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Resource not found: {resource_pk}")
+            conn.execute(
+                "UPDATE resources SET sha256 = ?, parse_status = ?, indexed_at = ? WHERE resource_pk = ?",
+                (sha256, parse_status, indexed_at, resource_pk),
+            )
+            updated = conn.execute("SELECT * FROM resources WHERE resource_pk = ?", (resource_pk,)).fetchone()
+            assert updated is not None
+            return _row_to_resource(updated)
+
+    def get_resource(self, resource_pk: str) -> Resource | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute("SELECT * FROM resources WHERE resource_pk = ?", (resource_pk,)).fetchone()
+            return _row_to_resource(row) if row else None
+        finally:
+            conn.close()
+
+    def list_resources_for_course(self, course_pk: str) -> list[Resource]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM resources WHERE course_pk = ? ORDER BY resource_type, file_name, created_at",
+                (course_pk,),
+            ).fetchall()
+            return [_row_to_resource(row) for row in rows]
+        finally:
+            conn.close()
+
+    def get_resource_version_by_hash(
+        self, resource_pk: str, sha256: str, *, parser_version: str | None = None
+    ) -> ResourceVersion | None:
+        conn = open_connection(self.db_path)
+        try:
+            if parser_version is None:
+                row = conn.execute(
+                    "SELECT * FROM resource_versions WHERE resource_pk = ? AND sha256 = ? ORDER BY created_at DESC LIMIT 1",
+                    (resource_pk, sha256.lower()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM resource_versions WHERE resource_pk = ? AND sha256 = ? AND parser_version = ? ORDER BY created_at DESC LIMIT 1",
+                    (resource_pk, sha256.lower(), parser_version),
+                ).fetchone()
+            return _row_to_resource_version(row) if row else None
+        finally:
+            conn.close()
+
+    def get_latest_resource_version(self, resource_pk: str) -> ResourceVersion | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM resource_versions WHERE resource_pk = ? ORDER BY created_at DESC LIMIT 1",
+                (resource_pk,),
+            ).fetchone()
+            return _row_to_resource_version(row) if row else None
+        finally:
+            conn.close()
+
+    def create_resource_version(
+        self,
+        *,
+        resource_pk: str,
+        sha256: str,
+        preserved_path: str | Path | None,
+        file_size: int | None,
+        parser_name: str,
+        parser_version: str,
+        parse_status: str,
+        parsed_artifact_path: str | Path | None,
+        warning_count: int,
+        indexed_at: str | None,
+    ) -> ResourceVersion:
+        now = utc_now_iso()
+        preserved = str(Path(preserved_path).resolve()) if preserved_path else None
+        parsed_path = str(Path(parsed_artifact_path).resolve()) if parsed_artifact_path else None
+        with transaction(self.db_path) as conn:
+            existing = conn.execute(
+                "SELECT version_pk FROM resource_versions WHERE resource_pk = ? AND sha256 = ? AND parser_version = ?",
+                (resource_pk, sha256.lower(), parser_version),
+            ).fetchone()
+            if existing is None:
+                version_pk = new_pk("resourcever")
+                conn.execute(
+                    """
+                    INSERT INTO resource_versions(
+                        version_pk, resource_pk, sha256, preserved_path, file_size, parser_name,
+                        parser_version, parse_status, parsed_artifact_path, warning_count, created_at, indexed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        version_pk, resource_pk, sha256.lower(), preserved, file_size, parser_name,
+                        parser_version, parse_status, parsed_path, int(warning_count), now, indexed_at,
+                    ),
+                )
+            else:
+                version_pk = existing["version_pk"]
+                conn.execute(
+                    """
+                    UPDATE resource_versions
+                    SET preserved_path = ?, file_size = ?, parser_name = ?, parse_status = ?,
+                        parsed_artifact_path = ?, warning_count = ?, indexed_at = ?
+                    WHERE version_pk = ?
+                    """,
+                    (preserved, file_size, parser_name, parse_status, parsed_path, int(warning_count), indexed_at, version_pk),
+                )
+            row = conn.execute("SELECT * FROM resource_versions WHERE version_pk = ?", (version_pk,)).fetchone()
+            assert row is not None
+            return _row_to_resource_version(row)
+
+    def replace_resource_blocks(
+        self,
+        *,
+        version_pk: str,
+        resource_pk: str,
+        blocks: list[dict],
+    ) -> list[ResourceBlock]:
+        import json
+
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            conn.execute("DELETE FROM resource_blocks WHERE version_pk = ?", (version_pk,))
+            result: list[ResourceBlock] = []
+            for block in blocks:
+                block_pk = new_pk("rblock")
+                conn.execute(
+                    """
+                    INSERT INTO resource_blocks(
+                        block_pk, version_pk, resource_pk, block_id, ordinal, block_type,
+                        locator_json, text, metadata_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        block_pk, version_pk, resource_pk, str(block["block_id"]), int(block["ordinal"]),
+                        str(block["block_type"]), json.dumps(block.get("locator") or {}, ensure_ascii=False, sort_keys=True, default=str),
+                        str(block["text"]), json.dumps(block.get("metadata") or {}, ensure_ascii=False, sort_keys=True, default=str), now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM resource_blocks WHERE block_pk = ?", (block_pk,)).fetchone()
+                assert row is not None
+                result.append(_row_to_resource_block(row))
+            return result
+
+    def list_resource_blocks(
+        self,
+        *,
+        resource_pk: str | None = None,
+        version_pk: str | None = None,
+    ) -> list[ResourceBlock]:
+        if not resource_pk and not version_pk:
+            raise ValueError("resource_pk or version_pk is required")
+        conn = open_connection(self.db_path)
+        try:
+            if version_pk:
+                rows = conn.execute(
+                    "SELECT * FROM resource_blocks WHERE version_pk = ? ORDER BY ordinal",
+                    (version_pk,),
+                ).fetchall()
+            else:
+                latest = conn.execute(
+                    "SELECT version_pk FROM resource_versions WHERE resource_pk = ? ORDER BY created_at DESC LIMIT 1",
+                    (resource_pk,),
+                ).fetchone()
+                if latest is None:
+                    return []
+                rows = conn.execute(
+                    "SELECT * FROM resource_blocks WHERE version_pk = ? ORDER BY ordinal",
+                    (latest["version_pk"],),
+                ).fetchall()
+            return [_row_to_resource_block(row) for row in rows]
         finally:
             conn.close()

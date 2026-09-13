@@ -46,6 +46,15 @@ class AudioProcessingConfig:
 
 
 @dataclass(frozen=True)
+class ResourceIngestionConfig:
+    preserve_source_copies: bool = True
+    max_block_chars: int = 20_000
+    tabular_preview_rows: int = 50
+    tabular_max_scan_rows: int = 100_000
+    parser_version: str = "stage5-v1"
+
+
+@dataclass(frozen=True)
 class TranscriptionConfig:
     provider: str = "openai"
     model: str = "gpt-transcribe"
@@ -64,6 +73,7 @@ class AppConfig:
     paths: AppPaths
     logging: LoggingConfig
     audio_processing: AudioProcessingConfig = field(default_factory=AudioProcessingConfig)
+    resource_ingestion: ResourceIngestionConfig = field(default_factory=ResourceIngestionConfig)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
 
 
@@ -108,6 +118,7 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
     paths_raw = raw.get("paths", {})
     logging_raw = raw.get("logging", {})
     audio_raw = raw.get("audio_processing", {})
+    resource_raw = raw.get("resource_ingestion", {})
     transcription_raw = raw.get("transcription", {})
 
     # app.yaml is expected under <project_root>/config/app.yaml.
@@ -148,6 +159,13 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             chunk_overlap_sec=float(audio_raw.get("chunk_overlap_sec", 10.0)),
             max_chunk_bytes=int(audio_raw.get("max_chunk_bytes", 22_000_000)),
             min_chunk_speech_ratio=float(audio_raw.get("min_chunk_speech_ratio", 0.001)),
+        ),
+        resource_ingestion=ResourceIngestionConfig(
+            preserve_source_copies=bool(resource_raw.get("preserve_source_copies", True)),
+            max_block_chars=int(resource_raw.get("max_block_chars", 20_000)),
+            tabular_preview_rows=int(resource_raw.get("tabular_preview_rows", 50)),
+            tabular_max_scan_rows=int(resource_raw.get("tabular_max_scan_rows", 100_000)),
+            parser_version=str(resource_raw.get("parser_version", "stage5-v1")),
         ),
         transcription=TranscriptionConfig(
             provider=str(transcription_raw.get("provider", "openai")),
@@ -237,6 +255,8 @@ def ensure_runtime_directories(config: AppConfig, courses: list[CourseConfig]) -
         (config.paths.data_dir / "transcripts" / level).mkdir(parents=True, exist_ok=True)
     (config.paths.data_dir / "jobs").mkdir(parents=True, exist_ok=True)
     (config.paths.data_dir / "evaluation").mkdir(parents=True, exist_ok=True)
+    for resource_level in ("source", "parsed", "manifests"):
+        (config.paths.data_dir / "resources" / resource_level).mkdir(parents=True, exist_ok=True)
 
     for course in courses:
         root = config.paths.courses_dir / course.slug

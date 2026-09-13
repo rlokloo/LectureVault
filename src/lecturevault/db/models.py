@@ -146,3 +146,47 @@ class CostUsage:
     currency: str
     pricing_version: str | None
     created_at: str
+
+
+@dataclass(frozen=True)
+class Resource:
+    resource_pk: str
+    course_pk: str
+    resource_type: str
+    file_path_or_url: str
+    file_name: str | None
+    mime_type: str | None
+    sha256: str | None
+    parse_status: str | None
+    indexed_at: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class ResourceVersion:
+    version_pk: str
+    resource_pk: str
+    sha256: str
+    preserved_path: str | None
+    file_size: int | None
+    parser_name: str
+    parser_version: str
+    parse_status: str
+    parsed_artifact_path: str | None
+    warning_count: int
+    created_at: str
+    indexed_at: str | None
+
+
+@dataclass(frozen=True)
+class ResourceBlock:
+    block_pk: str
+    version_pk: str
+    resource_pk: str
+    block_id: str
+    ordinal: int
+    block_type: str
+    locator_json: str
+    text: str
+    metadata_json: str
+    created_at: str

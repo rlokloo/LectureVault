@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 SCHEMA_SQL = """
@@ -93,6 +93,36 @@ CREATE TABLE IF NOT EXISTS resources (
     parse_status TEXT,
     indexed_at TEXT,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS resource_versions (
+    version_pk TEXT PRIMARY KEY,
+    resource_pk TEXT NOT NULL REFERENCES resources(resource_pk) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL,
+    preserved_path TEXT,
+    file_size INTEGER,
+    parser_name TEXT NOT NULL,
+    parser_version TEXT NOT NULL,
+    parse_status TEXT NOT NULL,
+    parsed_artifact_path TEXT,
+    warning_count INTEGER NOT NULL DEFAULT 0 CHECK (warning_count >= 0),
+    created_at TEXT NOT NULL,
+    indexed_at TEXT,
+    UNIQUE(resource_pk, sha256, parser_version)
+);
+
+CREATE TABLE IF NOT EXISTS resource_blocks (
+    block_pk TEXT PRIMARY KEY,
+    version_pk TEXT NOT NULL REFERENCES resource_versions(version_pk) ON DELETE CASCADE,
+    resource_pk TEXT NOT NULL REFERENCES resources(resource_pk) ON DELETE CASCADE,
+    block_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    block_type TEXT NOT NULL,
+    locator_json TEXT NOT NULL,
+    text TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(version_pk, block_id)
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -237,6 +267,12 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_lecture_type
     ON artifacts(lecture_pk, artifact_type);
 CREATE INDEX IF NOT EXISTS idx_resources_course_type
     ON resources(course_pk, resource_type);
+CREATE INDEX IF NOT EXISTS idx_resource_versions_resource_created
+    ON resource_versions(resource_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_resource_blocks_resource_ordinal
+    ON resource_blocks(resource_pk, ordinal);
+CREATE INDEX IF NOT EXISTS idx_resource_blocks_version_ordinal
+    ON resource_blocks(version_pk, ordinal);
 CREATE INDEX IF NOT EXISTS idx_segments_lecture_level
     ON transcript_segments(lecture_pk, transcript_level);
 CREATE INDEX IF NOT EXISTS idx_ambiguities_lecture_status

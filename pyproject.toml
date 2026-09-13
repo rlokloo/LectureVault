@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lecturevault"
-version = "0.6.2"
+version = "0.7.0"
 description = "Local-first bilingual AI lecture knowledge management system"
 requires-python = ">=3.11,<3.13"
 dependencies = [
@@ -15,6 +15,10 @@ dependencies = [
     "imageio-ffmpeg>=0.6,<0.7",
     "openai>=1.0",
     "python-dotenv>=1.0,<2.0",
+    "pypdf>=5.0,<7.0",
+    "python-pptx>=1.0,<2.0",
+    "openpyxl>=3.1,<4.0",
+    "python-docx>=1.1,<2.0",
 ]
 
 [project.optional-dependencies]

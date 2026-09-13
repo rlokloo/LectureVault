@@ -1,7 +1,7 @@
 # LectureVault
 
 LectureVault is a local-first bilingual AI lecture knowledge management system.
-The current implementation baseline is **Stage 3.5 / package version 0.5.0**.
+The current implementation baseline is **Stage 5 / package version 0.7.0**.
 
 Implemented:
 
@@ -9,8 +9,9 @@ Implemented:
 - Stage 1: Windows microphone recorder core and Lecture Markers;
 - Stage 2: PySide6 Recorder GUI and microphone preflight;
 - Stage 3: deterministic audio validation, quality analysis, VAD and chunking;
-- Stage 3.5: existing audio import, immutable source preservation, canonical WAV
-  normalization, duplicate detection and optional automatic Stage 3 processing.
+- Stage 3.5: existing audio import, immutable source preservation and canonical WAV;
+- Stage 4: multilingual GPT-Transcribe with retry/cache and raw transcript artifacts;
+- Stage 5: course-resource scanning, versioned preservation, parsing and provenance blocks.
 
 ## Runtime baseline
 
@@ -18,10 +19,9 @@ Implemented:
 - Git Bash
 - Python 3.11
 - SQLite
-- Obsidian integration: later stage
-- initial AI/STT integration: Stage 4+
+- Canonical notes: Obsidian (later rendering stage)
 
-## Setup / update
+## Update / test
 
 ```bash
 cd /c/Users/kimjy/Desktop/LectureVault
@@ -30,35 +30,43 @@ pip install -e ".[dev]"
 pytest -ra
 ```
 
-## Initialize
+## Initialize / migrate database
 
 ```bash
 lecturevault init
 ```
 
-## Recorder GUI
+## Stage 5 — Resource ingestion
 
-```bash
-lecturevault gui
+Put professor-provided materials under the configured course folder:
+
+```text
+courses/time_series_data_analysis/resources/
+├── syllabus/         # PDF
+├── lecture_slide/    # PDF / PPTX
+├── lab_practice/     # IPYNB
+├── reference/        # PDF / links.yaml / .url
+└── assignment/       # IPYNB / CSV / XLSX / DOCX
 ```
 
-## Import an existing recording
+Ingest the entire course context without week folders:
 
 ```bash
-lecturevault import-audio \
-  --file "/path/to/recording.m4a" \
+lecturevault ingest-resources \
   --course TSDA \
-  --term 2026F \
-  --sequence 1 \
-  --date 2026-09-03
+  --term 2026F
 ```
 
-The original file is left untouched. LectureVault stores an immutable source
-copy and a normalized PCM16/mono/48 kHz WAV master, then runs Stage 3 by default.
+Inspect the registry:
 
-See `APPLY_STAGE35.md` and `STAGE35_AUDIT.md` for the exact contract and test
-procedure.
+```bash
+lecturevault list-resources --course TSDA --term 2026F
+lecturevault show-resource --resource-pk RESOURCE_PK
+```
 
-## Stage 4 — Multilingual GPT-Transcribe
+Parsed resources are stored as immutable/versioned source snapshots plus structured
+JSON artifacts under `data/resources/`. PDF pages, PPTX slides, notebook cells,
+DOCX paragraphs/tables and tabular previews retain provenance locators. External
+reference URLs are registered but **not fetched from the web** in Stage 5.
 
-Stage 4 adds explicit, post-recording cloud STT through OpenAI `gpt-transcribe`. It preserves English/Korean code-switching, stores raw chunk responses and timestamped segments, maps timestamps to the immutable master WAV, records estimated per-chunk API cost, and caches successful chunks for retry/resume. Paid STT is **not** triggered automatically from the GUI in this stage; use `lecturevault transcribe --lecture-id ...` explicitly.
+See `APPLY_STAGE5.md` and `STAGE5_AUDIT.md` for the exact acceptance procedure.

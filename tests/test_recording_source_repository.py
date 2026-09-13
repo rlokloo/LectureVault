@@ -22,7 +22,7 @@ def _course():
 def test_recording_source_table_is_added_without_breaking_existing_schema(tmp_path):
     db = tmp_path / "lv.sqlite3"
     initialize_database(db)
-    assert SCHEMA_VERSION == 2
+    assert SCHEMA_VERSION == 3
     repo = LectureVaultRepository(db)
     repo.ensure_course(_course())
     lecture, _ = repo.create_lecture(

@@ -28,6 +28,13 @@ audio_processing:
   max_chunk_bytes: 22000000
   min_chunk_speech_ratio: 0.001
 
+resource_ingestion:
+  preserve_source_copies: true
+  max_block_chars: 20000
+  tabular_preview_rows: 50
+  tabular_max_scan_rows: 100000
+  parser_version: stage5-v1
+
 transcription:
   provider: openai
   model: gpt-transcribe

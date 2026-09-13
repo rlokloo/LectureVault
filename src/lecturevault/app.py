@@ -22,6 +22,7 @@ from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
 from lecturevault.recorder.markers import MarkerType
 from lecturevault.recorder.recording_service import RecordingService
+from lecturevault.resources.processor import ResourceIngestionProcessor
 from lecturevault.stt.openai_transcribe import OpenAITranscribeBackend
 from lecturevault.stt.processor import TranscriptionProcessor
 
@@ -389,6 +390,91 @@ def cmd_show_transcript(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def cmd_ingest_resources(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    courses = load_courses_config(args.courses)
+    processor = ResourceIngestionProcessor(
+        app_config=app_config,
+        repository=repo,
+        courses=courses,
+    )
+    result = processor.ingest(
+        course_code=args.course,
+        term=args.term,
+        force=args.force,
+        fail_fast=args.fail_fast,
+    )
+    print(f"course={result.course_code}/{result.term}")
+    print(f"resource_count={result.item_count}")
+    print(f"parsed_count={result.parsed_count}")
+    print(f"reused_count={result.reused_count}")
+    print(f"failed_count={result.failed_count}")
+    print(f"skipped_count={result.skipped_count}")
+    print(f"manifest_path={result.manifest_path}")
+    for item in result.items:
+        warnings = ";".join(item.warnings) if item.warnings else ""
+        print(
+            f"resource={item.resource_type}|{item.display_name}|status={item.parse_status}|"
+            f"blocks={item.block_count}|reused={str(item.reused).lower()}|"
+            f"resource_pk={item.resource_pk}|warnings={warnings}"
+        )
+    return 0 if result.failed_count == 0 else 2
+
+
+def cmd_list_resources(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    course = repo.get_course(args.course, args.term)
+    if course is None:
+        raise KeyError(f"Course not found: {args.course}/{args.term}")
+    resources = repo.list_resources_for_course(course.course_pk)
+    if not resources:
+        print("No resources registered.")
+        return 0
+    print("RESOURCE_PK\tTYPE\tSTATUS\tFILE\tSHA256")
+    for resource in resources:
+        digest = (resource.sha256 or "")[:12]
+        print(
+            f"{resource.resource_pk}\t{resource.resource_type}\t"
+            f"{resource.parse_status or ''}\t{resource.file_name or resource.file_path_or_url}\t{digest}"
+        )
+    return 0
+
+
+def cmd_show_resource(args: argparse.Namespace) -> int:
+    import json
+
+    _, _, repo = bootstrap(args.config, args.courses)
+    resource = repo.get_resource(args.resource_pk)
+    if resource is None:
+        raise KeyError(f"Resource not found: {args.resource_pk}")
+    version = repo.get_latest_resource_version(resource.resource_pk)
+    blocks = repo.list_resource_blocks(resource_pk=resource.resource_pk)
+    print(f"resource_pk={resource.resource_pk}")
+    print(f"resource_type={resource.resource_type}")
+    print(f"source={resource.file_path_or_url}")
+    print(f"file_name={resource.file_name}")
+    print(f"parse_status={resource.parse_status}")
+    print(f"sha256={resource.sha256}")
+    if version:
+        print(f"version_pk={version.version_pk}")
+        print(f"parser={version.parser_name}/{version.parser_version}")
+        print(f"parsed_artifact_path={version.parsed_artifact_path}")
+        print(f"warning_count={version.warning_count}")
+    print(f"block_count={len(blocks)}")
+    for block in blocks[: args.max_blocks]:
+        locator = json.loads(block.locator_json)
+        preview = " ".join(block.text.split())
+        if len(preview) > args.preview_chars:
+            preview = preview[: args.preview_chars - 1] + "…"
+        print(
+            f"block={block.block_id} type={block.block_type} "
+            f"locator={json.dumps(locator, ensure_ascii=False, sort_keys=True)} text={preview}"
+        )
+    if len(blocks) > args.max_blocks:
+        print(f"blocks_omitted={len(blocks) - args.max_blocks}")
+    return 0
+
 def cmd_show_lecture(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -549,6 +635,28 @@ def build_parser() -> argparse.ArgumentParser:
     show_transcript.add_argument("--lecture-id", required=True)
     show_transcript.add_argument("--preview-chars", type=int, default=160)
     show_transcript.set_defaults(func=cmd_show_transcript)
+
+
+    ingest_resources = sub.add_parser(
+        "ingest-resources",
+        help="Scan and parse course resources into structured Stage 5 blocks",
+    )
+    ingest_resources.add_argument("--course", required=True)
+    ingest_resources.add_argument("--term", required=True)
+    ingest_resources.add_argument("--force", action="store_true", help="Reparse unchanged resources")
+    ingest_resources.add_argument("--fail-fast", action="store_true", help="Stop on the first parser failure")
+    ingest_resources.set_defaults(func=cmd_ingest_resources)
+
+    list_resources = sub.add_parser("list-resources", help="List registered course resources")
+    list_resources.add_argument("--course", required=True)
+    list_resources.add_argument("--term", required=True)
+    list_resources.set_defaults(func=cmd_list_resources)
+
+    show_resource = sub.add_parser("show-resource", help="Show one parsed resource and provenance previews")
+    show_resource.add_argument("--resource-pk", required=True)
+    show_resource.add_argument("--max-blocks", type=int, default=8)
+    show_resource.add_argument("--preview-chars", type=int, default=180)
+    show_resource.set_defaults(func=cmd_show_resource)
 
     show = sub.add_parser("show-lecture", help="Show lecture recording/job/marker status")
     show.add_argument("--lecture-id", required=True)
