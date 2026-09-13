@@ -386,6 +386,38 @@ class LectureVaultRepository:
             assert updated is not None
             return _row_to_job(updated)
 
+    def get_latest_artifact(
+        self,
+        *,
+        lecture_pk: str | None,
+        artifact_type: str,
+    ) -> Artifact | None:
+        conn = open_connection(self.db_path)
+        try:
+            if lecture_pk is None:
+                row = conn.execute(
+                    """
+                    SELECT * FROM artifacts
+                    WHERE lecture_pk IS NULL AND artifact_type = ?
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (artifact_type,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT * FROM artifacts
+                    WHERE lecture_pk = ? AND artifact_type = ?
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (lecture_pk, artifact_type),
+                ).fetchone()
+            return _row_to_artifact(row) if row else None
+        finally:
+            conn.close()
+
     def create_artifact(
         self,
         *,
@@ -467,6 +499,30 @@ class LectureVaultRepository:
             return _row_to_recording(row) if row else None
         finally:
             conn.close()
+
+    def update_recording_quality_status(
+        self,
+        *,
+        lecture_pk: str,
+        quality_status: str,
+    ) -> Recording:
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM recordings WHERE lecture_pk = ? ORDER BY created_at DESC LIMIT 1",
+                (lecture_pk,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Recording not found for lecture: {lecture_pk}")
+            conn.execute(
+                "UPDATE recordings SET quality_status = ? WHERE recording_pk = ?",
+                (quality_status, row["recording_pk"]),
+            )
+            updated = conn.execute(
+                "SELECT * FROM recordings WHERE recording_pk = ?",
+                (row["recording_pk"],),
+            ).fetchone()
+            assert updated is not None
+            return _row_to_recording(updated)
 
     def register_finalized_recording(
         self,

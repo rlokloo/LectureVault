@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +26,32 @@ class LoggingConfig:
     file_name: str = "lecturevault.log"
 
 
+
+
+@dataclass(frozen=True)
+class AudioProcessingConfig:
+    quality_window_ms: int = 100
+    near_silence_dbfs: float = -50.0
+    low_level_warning_dbfs: float = -38.0
+    clipping_warning_ratio: float = 0.0005
+    vad_frame_ms: int = 30
+    vad_min_speech_ms: int = 150
+    vad_bridge_silence_ms: int = 300
+    vad_padding_ms: int = 180
+    min_total_speech_ratio: float = 0.005
+    chunk_target_sec: float = 210.0
+    chunk_overlap_sec: float = 10.0
+    max_chunk_bytes: int = 22_000_000
+    min_chunk_speech_ratio: float = 0.001
+
+
 @dataclass(frozen=True)
 class AppConfig:
     name: str
     environment: str
     paths: AppPaths
     logging: LoggingConfig
+    audio_processing: AudioProcessingConfig = field(default_factory=AudioProcessingConfig)
 
 
 @dataclass(frozen=True)
@@ -72,6 +92,7 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
     app_raw = raw.get("app", {})
     paths_raw = raw.get("paths", {})
     logging_raw = raw.get("logging", {})
+    audio_raw = raw.get("audio_processing", {})
 
     # app.yaml is expected under <project_root>/config/app.yaml.
     project_root = config_path.parent.parent.resolve()
@@ -96,6 +117,21 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
         logging=LoggingConfig(
             level=str(logging_raw.get("level", "INFO")).upper(),
             file_name=str(logging_raw.get("file_name", "lecturevault.log")),
+        ),
+        audio_processing=AudioProcessingConfig(
+            quality_window_ms=int(audio_raw.get("quality_window_ms", 100)),
+            near_silence_dbfs=float(audio_raw.get("near_silence_dbfs", -50.0)),
+            low_level_warning_dbfs=float(audio_raw.get("low_level_warning_dbfs", -38.0)),
+            clipping_warning_ratio=float(audio_raw.get("clipping_warning_ratio", 0.0005)),
+            vad_frame_ms=int(audio_raw.get("vad_frame_ms", 30)),
+            vad_min_speech_ms=int(audio_raw.get("vad_min_speech_ms", 150)),
+            vad_bridge_silence_ms=int(audio_raw.get("vad_bridge_silence_ms", 300)),
+            vad_padding_ms=int(audio_raw.get("vad_padding_ms", 180)),
+            min_total_speech_ratio=float(audio_raw.get("min_total_speech_ratio", 0.005)),
+            chunk_target_sec=float(audio_raw.get("chunk_target_sec", 210.0)),
+            chunk_overlap_sec=float(audio_raw.get("chunk_overlap_sec", 10.0)),
+            max_chunk_bytes=int(audio_raw.get("max_chunk_bytes", 22_000_000)),
+            min_chunk_speech_ratio=float(audio_raw.get("min_chunk_speech_ratio", 0.001)),
         ),
     )
 
@@ -160,6 +196,7 @@ def ensure_runtime_directories(config: AppConfig, courses: list[CourseConfig]) -
 
     (config.paths.data_dir / "audio" / "master").mkdir(parents=True, exist_ok=True)
     (config.paths.data_dir / "audio" / "temp").mkdir(parents=True, exist_ok=True)
+    (config.paths.data_dir / "audio" / "processing").mkdir(parents=True, exist_ok=True)
     for level in ("raw", "reviewed", "normalized"):
         (config.paths.data_dir / "transcripts" / level).mkdir(parents=True, exist_ok=True)
     (config.paths.data_dir / "jobs").mkdir(parents=True, exist_ok=True)

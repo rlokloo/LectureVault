@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date
 import sys
 
+from lecturevault.audio.processor import AudioProcessor, AudioProcessingResult
 from lecturevault.config import AppConfig, CourseConfig
 from lecturevault.db.repository import LectureVaultRepository
 
@@ -11,7 +12,7 @@ from .device_manager import DeviceProbeResult
 from .markers import MarkerType
 
 try:
-    from PySide6.QtCore import QDate, QTimer, Qt
+    from PySide6.QtCore import QDate, QThread, QTimer, Qt, Signal
     from PySide6.QtGui import QCloseEvent
     from PySide6.QtWidgets import (
         QApplication,
@@ -37,6 +38,24 @@ except ImportError as exc:  # pragma: no cover - runtime dependency path
     ) from exc
 
 
+
+class AudioProcessingThread(QThread):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, *, processor: AudioProcessor, lecture_id: str, parent=None) -> None:
+        super().__init__(parent)
+        self.processor = processor
+        self.lecture_id = lecture_id
+
+    def run(self) -> None:
+        try:
+            result = self.processor.process(lecture_id=self.lecture_id)
+            self.succeeded.emit(result)
+        except Exception as exc:  # pragma: no cover - exercised in hardware/UI path
+            self.failed.emit(str(exc))
+
+
 def _format_duration(seconds: float) -> str:
     total = max(0, int(seconds))
     hours, remainder = divmod(total, 3600)
@@ -50,12 +69,15 @@ class RecorderWindow(QMainWindow):
         *,
         controller: RecorderController,
         courses: list[CourseConfig],
+        audio_processor: AudioProcessor | None = None,
     ) -> None:
         super().__init__()
         self.controller = controller
         self.courses = courses
+        self.audio_processor = audio_processor
         self._probes: dict[int, DeviceProbeResult] = {}
         self._paused = False
+        self._processing_thread: AudioProcessingThread | None = None
 
         self.setWindowTitle("LectureVault Recorder")
         self.setMinimumWidth(680)
@@ -101,12 +123,12 @@ class RecorderWindow(QMainWindow):
         setup_form.addRow("Device status", self.device_details)
 
         self.auto_process_checkbox = QCheckBox(
-            "Continue pipeline automatically after recording (Stage 3+)"
+            "Process audio automatically after recording (Stage 3)"
         )
         self.auto_process_checkbox.setChecked(True)
-        self.auto_process_checkbox.setEnabled(False)
+        self.auto_process_checkbox.setEnabled(audio_processor is not None)
         self.auto_process_checkbox.setToolTip(
-            "The downstream audio/STT pipeline is implemented from Stage 3 onward."
+            "Run validation, quality analysis, VAD, and chunking after the WAV is finalized."
         )
         setup_form.addRow("Pipeline", self.auto_process_checkbox)
         layout.addWidget(setup_group)
@@ -344,9 +366,69 @@ class RecorderWindow(QMainWindow):
             )
             self.statusBar().showMessage("Recording safely finalized")
             self._refresh_sequence()
+            if self.auto_process_checkbox.isChecked() and self.audio_processor is not None:
+                self._start_audio_processing(finalized.lecture.lecture_id)
         except Exception as exc:
             QMessageBox.critical(self, "Stop/finalize failed", str(exc))
             self.statusBar().showMessage("Finalize failed; inspect logs before retrying")
+
+    def _start_audio_processing(self, lecture_id: str) -> None:
+        if self._processing_thread is not None and self._processing_thread.isRunning():
+            return
+        self._set_processing_controls(True)
+        self.last_event_label.setText(f"Processing audio for {lecture_id}...")
+        self.statusBar().showMessage("Stage 3 audio processing")
+        thread = AudioProcessingThread(
+            processor=self.audio_processor,
+            lecture_id=lecture_id,
+            parent=self,
+        )
+        thread.succeeded.connect(self._audio_processing_succeeded)
+        thread.failed.connect(self._audio_processing_failed)
+        thread.finished.connect(self._audio_processing_finished)
+        self._processing_thread = thread
+        thread.start()
+
+    def _set_processing_controls(self, processing: bool) -> None:
+        if processing:
+            self.course_combo.setEnabled(False)
+            self.date_edit.setEnabled(False)
+            self.sequence_spin.setEnabled(False)
+            self.device_combo.setEnabled(False)
+            self.refresh_devices_button.setEnabled(False)
+            self.start_button.setEnabled(False)
+            self.auto_process_checkbox.setEnabled(False)
+        else:
+            self.course_combo.setEnabled(True)
+            self.date_edit.setEnabled(True)
+            self.sequence_spin.setEnabled(True)
+            self.device_combo.setEnabled(True)
+            self.refresh_devices_button.setEnabled(True)
+            self.auto_process_checkbox.setEnabled(self.audio_processor is not None)
+            self._set_recording_controls(active=False)
+
+    def _audio_processing_succeeded(self, result: AudioProcessingResult) -> None:
+        self.last_event_label.setText(
+            f"Audio validated · quality={result.quality.status} · "
+            f"speech={result.vad.speech_ratio:.1%} · chunks={len(result.chunks.chunks)}"
+        )
+        self.statusBar().showMessage("Stage 3 audio processing complete")
+
+    def _audio_processing_failed(self, message: str) -> None:
+        self.last_event_label.setText("Audio processing failed; recording remains preserved.")
+        self.statusBar().showMessage("Stage 3 audio processing failed")
+        QMessageBox.critical(
+            self,
+            "Audio processing failed",
+            "The master WAV is preserved. You can inspect the error and retry with "
+            f"`lecturevault process-audio --retry`.\n\n{message}",
+        )
+
+    def _audio_processing_finished(self) -> None:
+        self._set_processing_controls(False)
+        if self._processing_thread is not None:
+            self._processing_thread.deleteLater()
+        self._processing_thread = None
 
     def _update_live_metrics(self) -> None:
         if not self.controller.is_active:
@@ -355,6 +437,14 @@ class RecorderWindow(QMainWindow):
         self.input_meter.setValue(int(round(self.controller.input_level * 100)))
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API name
+        if self._processing_thread is not None and self._processing_thread.isRunning():
+            QMessageBox.information(
+                self,
+                "Audio processing is active",
+                "Wait for Stage 3 audio processing to finish before closing LectureVault.",
+            )
+            event.ignore()
+            return
         if not self.controller.is_active:
             event.accept()
             return
@@ -395,6 +485,11 @@ def run_recorder_gui(
         courses=courses,
         repository=repository,
     )
-    window = RecorderWindow(controller=controller, courses=courses)
+    audio_processor = AudioProcessor(app_config=app_config, repository=repository)
+    window = RecorderWindow(
+        controller=controller,
+        courses=courses,
+        audio_processor=audio_processor,
+    )
     window.show()
     return int(app.exec())

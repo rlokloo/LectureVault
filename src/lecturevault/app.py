@@ -6,6 +6,7 @@ import logging
 import sys
 import time
 
+from lecturevault.audio.processor import AudioProcessor
 from lecturevault.config import (
     ensure_runtime_directories,
     load_app_config,
@@ -208,6 +209,30 @@ def cmd_record(args: argparse.Namespace) -> int:
         raise
 
 
+
+def cmd_process_audio(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    processor = AudioProcessor(app_config=app_config, repository=repo)
+    result = processor.process(
+        lecture_id=args.lecture_id,
+        retry=args.retry,
+        materialize_chunks=not args.no_materialize_chunks,
+    )
+    print(f"lecture_id={result.lecture_id}")
+    print(f"job_state={result.job.state}")
+    print(f"reused={str(result.reused).lower()}")
+    print(f"quality_status={result.quality.status}")
+    print(f"overall_rms_dbfs={result.quality.overall_rms_dbfs:.3f}")
+    print(f"peak_dbfs={result.quality.peak_dbfs:.3f}")
+    print(f"speech_ratio={result.vad.speech_ratio:.6f}")
+    print(f"speech_intervals={len(result.vad.intervals)}")
+    print(f"chunk_count={len(result.chunks.chunks)}")
+    print(f"manifest_path={result.manifest_path}")
+    for warning in result.quality.warnings:
+        print(f"quality_warning={warning}")
+    return 0
+
+
 def cmd_show_lecture(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -229,6 +254,7 @@ def cmd_show_lecture(args: argparse.Namespace) -> int:
         print(f"recording_path={recording.master_audio_path}")
         print(f"recording_duration_sec={recording.duration_sec}")
         print(f"recording_sha256={recording.sha256}")
+        print(f"recording_quality_status={recording.quality_status}")
     else:
         print("recording_path=None")
     print(f"marker_count={len(markers)}")
@@ -279,6 +305,23 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--duration", type=float, help="Non-interactive recording duration in seconds")
     record.add_argument("--retry", action="store_true", help="Retry only when job state is FAILED_RECORDING")
     record.set_defaults(func=cmd_record)
+
+    process_audio = sub.add_parser(
+        "process-audio",
+        help="Run Stage 3 validation, quality analysis, VAD, and chunking",
+    )
+    process_audio.add_argument("--lecture-id", required=True)
+    process_audio.add_argument(
+        "--retry",
+        action="store_true",
+        help="Retry a lecture currently in FAILED_AUDIO",
+    )
+    process_audio.add_argument(
+        "--no-materialize-chunks",
+        action="store_true",
+        help="Create the deterministic chunk plan without writing chunk WAV files",
+    )
+    process_audio.set_defaults(func=cmd_process_audio)
 
     show = sub.add_parser("show-lecture", help="Show lecture recording/job/marker status")
     show.add_argument("--lecture-id", required=True)

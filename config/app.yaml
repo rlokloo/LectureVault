@@ -11,3 +11,19 @@ paths:
 logging:
   level: INFO
   file_name: lecturevault.log
+
+
+audio_processing:
+  quality_window_ms: 100
+  near_silence_dbfs: -50.0
+  low_level_warning_dbfs: -38.0
+  clipping_warning_ratio: 0.0005
+  vad_frame_ms: 30
+  vad_min_speech_ms: 150
+  vad_bridge_silence_ms: 300
+  vad_padding_ms: 180
+  min_total_speech_ratio: 0.005
+  chunk_target_sec: 210.0
+  chunk_overlap_sec: 10.0
+  max_chunk_bytes: 22000000
+  min_chunk_speech_ratio: 0.001
