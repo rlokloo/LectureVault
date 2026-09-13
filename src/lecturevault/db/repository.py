@@ -16,7 +16,18 @@ from lecturevault.pipeline.states import (
 )
 
 from .connection import open_connection, transaction
-from .models import Artifact, Course, Job, Lecture, Marker, Recording, RecordingSource
+from .models import (
+    Artifact,
+    CostUsage,
+    Course,
+    Job,
+    Lecture,
+    Marker,
+    ModelRun,
+    Recording,
+    RecordingSource,
+    TranscriptSegment,
+)
 
 
 def utc_now_iso() -> str:
@@ -59,6 +70,18 @@ def _row_to_recording_source(row: sqlite3.Row) -> RecordingSource:
 
 def _row_to_marker(row: sqlite3.Row) -> Marker:
     return Marker(**dict(row))
+
+
+def _row_to_transcript_segment(row: sqlite3.Row) -> TranscriptSegment:
+    return TranscriptSegment(**dict(row))
+
+
+def _row_to_model_run(row: sqlite3.Row) -> ModelRun:
+    return ModelRun(**dict(row))
+
+
+def _row_to_cost_usage(row: sqlite3.Row) -> CostUsage:
+    return CostUsage(**dict(row))
 
 
 class LectureVaultRepository:
@@ -771,5 +794,148 @@ class LectureVaultRepository:
                 (job_pk,),
             ).fetchall()
             return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+
+    def replace_transcript_segments(
+        self,
+        *,
+        lecture_pk: str,
+        transcript_level: str,
+        segments: list[dict],
+    ) -> list[TranscriptSegment]:
+        now = utc_now_iso()
+        level = transcript_level.strip().upper()
+        with transaction(self.db_path) as conn:
+            conn.execute(
+                "DELETE FROM transcript_segments WHERE lecture_pk = ? AND transcript_level = ?",
+                (lecture_pk, level),
+            )
+            result: list[TranscriptSegment] = []
+            for item in segments:
+                segment_pk = new_pk("segment")
+                conn.execute(
+                    """
+                    INSERT INTO transcript_segments(
+                        segment_pk, lecture_pk, transcript_level, segment_id,
+                        start_sec, end_sec, text, language, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        segment_pk, lecture_pk, level, str(item["segment_id"]),
+                        float(item["start_sec"]), float(item["end_sec"]),
+                        str(item["text"]), item.get("language"), now,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM transcript_segments WHERE segment_pk = ?",
+                    (segment_pk,),
+                ).fetchone()
+                assert row is not None
+                result.append(_row_to_transcript_segment(row))
+            return result
+
+    def list_transcript_segments(
+        self,
+        *,
+        lecture_pk: str,
+        transcript_level: str,
+    ) -> list[TranscriptSegment]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT * FROM transcript_segments
+                WHERE lecture_pk = ? AND transcript_level = ?
+                ORDER BY start_sec, segment_id
+                """,
+                (lecture_pk, transcript_level.strip().upper()),
+            ).fetchall()
+            return [_row_to_transcript_segment(row) for row in rows]
+        finally:
+            conn.close()
+
+    def create_model_run(
+        self,
+        *,
+        lecture_pk: str | None,
+        stage: str,
+        provider: str,
+        model: str,
+        prompt_version: str | None,
+        input_hash: str | None,
+        output_hash: str | None,
+        latency_ms: int | None,
+        status: str,
+    ) -> ModelRun:
+        now = utc_now_iso()
+        model_run_pk = new_pk("modelrun")
+        with transaction(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO model_runs(
+                    model_run_pk, lecture_pk, stage, provider, model, prompt_version,
+                    input_hash, output_hash, latency_ms, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    model_run_pk, lecture_pk, stage, provider, model, prompt_version,
+                    input_hash, output_hash, latency_ms, status, now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM model_runs WHERE model_run_pk = ?",
+                (model_run_pk,),
+            ).fetchone()
+            assert row is not None
+            return _row_to_model_run(row)
+
+    def create_cost_usage(
+        self,
+        *,
+        lecture_pk: str | None,
+        model_run_pk: str | None,
+        provider: str,
+        model: str,
+        audio_minutes: float | None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        estimated_cost: float = 0.0,
+        currency: str = "USD",
+        pricing_version: str | None = None,
+    ) -> CostUsage:
+        now = utc_now_iso()
+        cost_pk = new_pk("cost")
+        with transaction(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO cost_usage(
+                    cost_pk, lecture_pk, model_run_pk, provider, model, audio_minutes,
+                    input_tokens, output_tokens, estimated_cost, currency,
+                    pricing_version, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cost_pk, lecture_pk, model_run_pk, provider, model, audio_minutes,
+                    input_tokens, output_tokens, float(estimated_cost), currency,
+                    pricing_version, now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM cost_usage WHERE cost_pk = ?",
+                (cost_pk,),
+            ).fetchone()
+            assert row is not None
+            return _row_to_cost_usage(row)
+
+    def get_course_by_pk(self, course_pk: str) -> Course | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM courses WHERE course_pk = ?",
+                (course_pk,),
+            ).fetchone()
+            return _row_to_course(row) if row else None
         finally:
             conn.close()

@@ -102,3 +102,47 @@ class Marker:
     marker_type: str
     note: str | None
     created_at: str
+
+
+@dataclass(frozen=True)
+class TranscriptSegment:
+    segment_pk: str
+    lecture_pk: str
+    transcript_level: str
+    segment_id: str
+    start_sec: float
+    end_sec: float
+    text: str
+    language: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class ModelRun:
+    model_run_pk: str
+    lecture_pk: str | None
+    stage: str
+    provider: str
+    model: str
+    prompt_version: str | None
+    input_hash: str | None
+    output_hash: str | None
+    latency_ms: int | None
+    status: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class CostUsage:
+    cost_pk: str
+    lecture_pk: str | None
+    model_run_pk: str | None
+    provider: str
+    model: str
+    audio_minutes: float | None
+    input_tokens: int | None
+    output_tokens: int | None
+    estimated_cost: float
+    currency: str
+    pricing_version: str | None
+    created_at: str

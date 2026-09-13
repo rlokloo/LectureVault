@@ -22,6 +22,8 @@ from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
 from lecturevault.recorder.markers import MarkerType
 from lecturevault.recorder.recording_service import RecordingService
+from lecturevault.stt.openai_transcribe import OpenAITranscribeBackend
+from lecturevault.stt.processor import TranscriptionProcessor
 
 
 LOGGER = logging.getLogger(__name__)
@@ -29,6 +31,11 @@ LOGGER = logging.getLogger(__name__)
 
 def bootstrap(app_config_path: str, courses_config_path: str):
     app_config = load_app_config(app_config_path)
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(app_config.paths.project_root / ".env", override=False)
+    except ImportError:
+        pass
     courses = load_courses_config(courses_config_path)
     ensure_runtime_directories(app_config, courses)
     configure_logging(app_config)
@@ -317,6 +324,71 @@ def cmd_import_audio_batch(args: argparse.Namespace) -> int:
     return 0 if failures == 0 else 2
 
 
+def cmd_transcribe(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    course_configs = load_courses_config(args.courses)
+    if app_config.transcription.provider.lower() != "openai":
+        raise ValueError(
+            f"Stage 4 currently implements provider=openai; got {app_config.transcription.provider}"
+        )
+    backend = OpenAITranscribeBackend(
+        model=args.model or app_config.transcription.model,
+        api_key_env=app_config.transcription.api_key_env,
+        timeout_sec=app_config.transcription.timeout_sec,
+        max_retries=app_config.transcription.max_retries,
+    )
+    processor = TranscriptionProcessor(
+        app_config=app_config,
+        repository=repo,
+        backend=backend,
+        course_configs=course_configs,
+    )
+    result = processor.process(
+        lecture_id=args.lecture_id,
+        retry=args.retry,
+        keywords=tuple(args.keyword or ()),
+    )
+    print(f"lecture_id={result.lecture_id}")
+    print(f"job_state={result.job.state}")
+    print(f"reused={str(result.reused).lower()}")
+    print(f"provider={backend.provider}")
+    print(f"model={backend.model}")
+    print(f"chunk_count={result.chunk_count}")
+    print(f"api_chunk_count={result.api_chunk_count}")
+    print(f"cached_chunk_count={result.cached_chunk_count}")
+    print(f"language={result.language_summary.get('overall', 'unknown')}")
+    print(f"estimated_cost_usd={result.estimated_cost_usd:.6f}")
+    print(f"raw_transcript_json={result.json_path}")
+    print(f"raw_transcript_text={result.text_path}")
+    return 0
+
+
+def cmd_show_transcript(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    lecture = repo.get_lecture(args.lecture_id)
+    if lecture is None:
+        raise KeyError(f"Lecture not found: {args.lecture_id}")
+    segments = repo.list_transcript_segments(
+        lecture_pk=lecture.lecture_pk,
+        transcript_level="RAW",
+    )
+    if not segments:
+        print("raw_transcript=None")
+        return 0
+    print(f"lecture_id={lecture.lecture_id}")
+    print(f"segment_count={len(segments)}")
+    for segment in segments:
+        preview = " ".join(segment.text.split())
+        if len(preview) > args.preview_chars:
+            preview = preview[: args.preview_chars - 1] + "…"
+        print(
+            f"segment={segment.segment_id} "
+            f"range={segment.start_sec:.3f}-{segment.end_sec:.3f}s "
+            f"language={segment.language or 'unknown'} text={preview}"
+        )
+    return 0
+
+
 def cmd_show_lecture(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -349,6 +421,14 @@ def cmd_show_lecture(args: argparse.Namespace) -> int:
             print("recording_source=RECORDER")
     else:
         print("recording_path=None")
+    raw_transcript = repo.get_latest_artifact(
+        lecture_pk=lecture.lecture_pk,
+        artifact_type="RAW_TRANSCRIPT_JSON",
+    )
+    if raw_transcript:
+        print(f"raw_transcript_path={raw_transcript.file_path}")
+    else:
+        print("raw_transcript_path=None")
     print(f"marker_count={len(markers)}")
     for marker in markers:
         note = f" note={marker.note}" if marker.note else ""
@@ -439,6 +519,36 @@ def build_parser() -> argparse.ArgumentParser:
     import_batch.add_argument("--continue-on-error", action="store_true")
     import_batch.add_argument("--no-process-audio", action="store_true")
     import_batch.set_defaults(func=cmd_import_audio_batch)
+
+    transcribe = sub.add_parser(
+        "transcribe",
+        help="Run Stage 4 multilingual GPT-Transcribe on Stage 3 chunks",
+    )
+    transcribe.add_argument("--lecture-id", required=True)
+    transcribe.add_argument(
+        "--keyword",
+        action="append",
+        default=[],
+        help="Optional domain keyword hint; repeat for multiple terms",
+    )
+    transcribe.add_argument(
+        "--model",
+        help="Override the configured transcription model for this run",
+    )
+    transcribe.add_argument(
+        "--retry",
+        action="store_true",
+        help="Resume a FAILED_STT job using already cached successful chunks",
+    )
+    transcribe.set_defaults(func=cmd_transcribe)
+
+    show_transcript = sub.add_parser(
+        "show-transcript",
+        help="Show raw Stage 4 transcript chunk metadata and previews",
+    )
+    show_transcript.add_argument("--lecture-id", required=True)
+    show_transcript.add_argument("--preview-chars", type=int, default=160)
+    show_transcript.set_defaults(func=cmd_show_transcript)
 
     show = sub.add_parser("show-lecture", help="Show lecture recording/job/marker status")
     show.add_argument("--lecture-id", required=True)

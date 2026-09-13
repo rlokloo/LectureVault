@@ -9,3 +9,7 @@ courses:
     default_duration_min: 120
     total_weeks: 15
     current_week: 2
+    primary_language: en
+    expected_languages:
+      - en
+      - ko

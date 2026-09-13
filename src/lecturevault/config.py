@@ -46,12 +46,25 @@ class AudioProcessingConfig:
 
 
 @dataclass(frozen=True)
+class TranscriptionConfig:
+    provider: str = "openai"
+    model: str = "gpt-transcribe"
+    api_key_env: str = "OPENAI_API_KEY"
+    timeout_sec: float = 180.0
+    max_retries: int = 2
+    price_per_audio_minute_usd: float = 0.0045
+    pricing_version: str = "2026-09-13"
+    prompt_version: str = "stage4-context-v1"
+
+
+@dataclass(frozen=True)
 class AppConfig:
     name: str
     environment: str
     paths: AppPaths
     logging: LoggingConfig
     audio_processing: AudioProcessingConfig = field(default_factory=AudioProcessingConfig)
+    transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
 
 
 @dataclass(frozen=True)
@@ -66,6 +79,8 @@ class CourseConfig:
     default_duration_min: int
     total_weeks: int
     current_week: int | None = None
+    primary_language: str = "en"
+    expected_languages: tuple[str, ...] = ("en", "ko")
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -93,6 +108,7 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
     paths_raw = raw.get("paths", {})
     logging_raw = raw.get("logging", {})
     audio_raw = raw.get("audio_processing", {})
+    transcription_raw = raw.get("transcription", {})
 
     # app.yaml is expected under <project_root>/config/app.yaml.
     project_root = config_path.parent.parent.resolve()
@@ -132,6 +148,18 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             chunk_overlap_sec=float(audio_raw.get("chunk_overlap_sec", 10.0)),
             max_chunk_bytes=int(audio_raw.get("max_chunk_bytes", 22_000_000)),
             min_chunk_speech_ratio=float(audio_raw.get("min_chunk_speech_ratio", 0.001)),
+        ),
+        transcription=TranscriptionConfig(
+            provider=str(transcription_raw.get("provider", "openai")),
+            model=str(transcription_raw.get("model", "gpt-transcribe")),
+            api_key_env=str(transcription_raw.get("api_key_env", "OPENAI_API_KEY")),
+            timeout_sec=float(transcription_raw.get("timeout_sec", 180.0)),
+            max_retries=int(transcription_raw.get("max_retries", 2)),
+            price_per_audio_minute_usd=float(
+                transcription_raw.get("price_per_audio_minute_usd", 0.0045)
+            ),
+            pricing_version=str(transcription_raw.get("pricing_version", "2026-09-13")),
+            prompt_version=str(transcription_raw.get("prompt_version", "stage4-context-v1")),
         ),
     )
 
@@ -178,6 +206,12 @@ def load_courses_config(path: str | Path = "config/courses.yaml") -> list[Course
             total_weeks=int(item["total_weeks"]),
             current_week=(
                 int(item["current_week"]) if item.get("current_week") is not None else None
+            ),
+            primary_language=str(item.get("primary_language", "en")).strip().lower(),
+            expected_languages=tuple(
+                str(value).strip().lower()
+                for value in item.get("expected_languages", ["en", "ko"])
+                if str(value).strip()
             ),
         )
 

@@ -58,3 +58,7 @@ copy and a normalized PCM16/mono/48 kHz WAV master, then runs Stage 3 by default
 
 See `APPLY_STAGE35.md` and `STAGE35_AUDIT.md` for the exact contract and test
 procedure.
+
+## Stage 4 — Multilingual GPT-Transcribe
+
+Stage 4 adds explicit, post-recording cloud STT through OpenAI `gpt-transcribe`. It preserves English/Korean code-switching, stores raw chunk responses and timestamped segments, maps timestamps to the immutable master WAV, records estimated per-chunk API cost, and caches successful chunks for retry/resume. Paid STT is **not** triggered automatically from the GUI in this stage; use `lecturevault transcribe --lecture-id ...` explicitly.

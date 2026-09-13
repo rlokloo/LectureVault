@@ -27,3 +27,13 @@ audio_processing:
   chunk_overlap_sec: 10.0
   max_chunk_bytes: 22000000
   min_chunk_speech_ratio: 0.001
+
+transcription:
+  provider: openai
+  model: gpt-transcribe
+  api_key_env: OPENAI_API_KEY
+  timeout_sec: 180
+  max_retries: 2
+  price_per_audio_minute_usd: 0.0045
+  pricing_version: "2026-09-13"
+  prompt_version: stage4-context-v1
