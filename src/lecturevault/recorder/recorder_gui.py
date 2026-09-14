@@ -7,6 +7,11 @@ from lecturevault.audio.importer import ExternalAudioImporter, ExternalAudioImpo
 from lecturevault.audio.processor import AudioProcessor, AudioProcessingResult
 from lecturevault.config import AppConfig, CourseConfig
 from lecturevault.db.repository import LectureVaultRepository
+from lecturevault.resources.binding import (
+    LectureResourceBindingService,
+    PreparedLectureResource,
+)
+from lecturevault.resources.selection import ResourceSelectionModel, normalized_path_key
 
 from .controller import RecorderController
 from .device_manager import DeviceProbeResult
@@ -20,17 +25,23 @@ try:
         QCheckBox,
         QComboBox,
         QDateEdit,
+        QDialog,
+        QDialogButtonBox,
         QFileDialog,
         QFormLayout,
         QGridLayout,
         QGroupBox,
         QHBoxLayout,
+        QListWidget,
+        QListWidgetItem,
         QLabel,
         QMainWindow,
         QMessageBox,
         QProgressBar,
         QPushButton,
         QSpinBox,
+        QInputDialog,
+        QAbstractItemView,
         QVBoxLayout,
         QWidget,
     )
@@ -98,6 +109,139 @@ class AudioProcessingThread(QThread):
             self.failed.emit(str(exc))
 
 
+class ResourcePreparationThread(QThread):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        service: LectureResourceBindingService,
+        course_code: str,
+        term: str,
+        paths: tuple[str, ...],
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.course_code = course_code
+        self.term = term
+        self.paths = paths
+
+    def run(self) -> None:
+        try:
+            prepared = self.service.prepare_files(
+                course_code=self.course_code,
+                term=self.term,
+                paths=self.paths,
+            )
+            self.succeeded.emit(prepared)
+        except Exception as exc:  # pragma: no cover - GUI / filesystem path
+            self.failed.emit(str(exc))
+
+
+class ExistingLectureResourceDialog(QDialog):
+    """Small post-recording editor for explicit PRIMARY resource bindings."""
+
+    def __init__(
+        self,
+        *,
+        service: LectureResourceBindingService,
+        lecture_id: str,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.lecture_id = lecture_id
+        self.setWindowTitle(f"Lecture Resources — {lecture_id}")
+        self.setMinimumWidth(680)
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "Explicit bindings are PRIMARY evidence for this lecture. Removing a binding "
+            "does not delete the underlying course resource."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.list_widget = QListWidget()
+        self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        layout.addWidget(self.list_widget)
+        row = QHBoxLayout()
+        self.add_button = QPushButton("+ Add Files…")
+        self.remove_button = QPushButton("Remove Selected")
+        self.clear_all_button = QPushButton("Clear All")
+        self.add_button.clicked.connect(self._add)
+        self.remove_button.clicked.connect(self._remove)
+        self.clear_all_button.clicked.connect(self._clear_all)
+        row.addWidget(self.add_button)
+        row.addWidget(self.remove_button)
+        row.addWidget(self.clear_all_button)
+        layout.addLayout(row)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._reload()
+
+    def _reload(self) -> None:
+        self.list_widget.clear()
+        for item in self.service.list_bound(self.lecture_id):
+            label = item.resource.file_name or item.resource.file_path_or_url
+            widget_item = QListWidgetItem(f"{label}  [{item.resource.resource_type}]")
+            widget_item.setData(Qt.ItemDataRole.UserRole, item.resource.resource_pk)
+            widget_item.setToolTip(
+                f"resource_pk={item.resource.resource_pk}\nversion_pk={item.version.version_pk}\n"
+                f"source={item.resource.file_path_or_url}"
+            )
+            self.list_widget.addItem(widget_item)
+
+    def _add(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Add Resources to Existing Lecture",
+            "",
+            "Supported lecture resources (*.pdf *.pptx *.ipynb *.docx *.csv *.xlsx);;All files (*)",
+        )
+        if not paths:
+            return
+        try:
+            self.service.prepare_and_bind(lecture_id=self.lecture_id, paths=paths)
+            self._reload()
+        except Exception as exc:
+            QMessageBox.critical(self, "Could not bind resources", str(exc))
+
+    def _remove(self) -> None:
+        selected = self.list_widget.selectedItems()
+        if not selected:
+            return
+        try:
+            for item in selected:
+                resource_pk = item.data(Qt.ItemDataRole.UserRole)
+                if resource_pk:
+                    self.service.unbind(lecture_id=self.lecture_id, resource_pk=str(resource_pk))
+            self._reload()
+        except Exception as exc:
+            QMessageBox.critical(self, "Could not remove resource binding", str(exc))
+
+    def _clear_all(self) -> None:
+        if self.list_widget.count() == 0:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Clear lecture resource bindings",
+            "Remove all PRIMARY bindings from this lecture?\n\n"
+            "The registered resources, preserved files, parsed blocks, and lexicon evidence "
+            "will not be deleted.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.service.unbind_all(lecture_id=self.lecture_id)
+            self._reload()
+        except Exception as exc:
+            QMessageBox.critical(self, "Could not clear resource bindings", str(exc))
+
+
 def _format_duration(seconds: float) -> str:
     total = max(0, int(seconds))
     hours, remainder = divmod(total, 3600)
@@ -113,16 +257,22 @@ class RecorderWindow(QMainWindow):
         courses: list[CourseConfig],
         audio_processor: AudioProcessor | None = None,
         audio_importer: ExternalAudioImporter | None = None,
+        resource_binding_service: LectureResourceBindingService | None = None,
     ) -> None:
         super().__init__()
         self.controller = controller
         self.courses = courses
         self.audio_processor = audio_processor
         self.audio_importer = audio_importer
+        self.resource_binding_service = resource_binding_service
         self._probes: dict[int, DeviceProbeResult] = {}
         self._paused = False
         self._processing_thread: AudioProcessingThread | None = None
         self._import_thread: AudioImportThread | None = None
+        self._resource_thread: ResourcePreparationThread | None = None
+        self._resource_selection = ResourceSelectionModel()
+        self._prepared_resources: dict[str, PreparedLectureResource] = {}
+        self._resource_errors: dict[str, str] = {}
 
         self.setWindowTitle("LectureVault Recorder")
         self.setMinimumWidth(680)
@@ -140,7 +290,7 @@ class RecorderWindow(QMainWindow):
                 f"{course.name_en} ({course.code}/{course.term})",
                 (course.code, course.term),
             )
-        self.course_combo.currentIndexChanged.connect(self._refresh_sequence)
+        self.course_combo.currentIndexChanged.connect(self._course_changed)
         setup_form.addRow("Course", self.course_combo)
 
         self.date_edit = QDateEdit(QDate.currentDate())
@@ -185,6 +335,40 @@ class RecorderWindow(QMainWindow):
         self.import_audio_button.clicked.connect(self.import_existing_audio)
         setup_form.addRow("Existing audio", self.import_audio_button)
         layout.addWidget(setup_group)
+
+        resources_group = QGroupBox("Current lecture resources")
+        resources_layout = QVBoxLayout(resources_group)
+        resources_help = QLabel(
+            "Files selected here become PRIMARY evidence for this lecture. "
+            "Other registered course resources remain available as lower-priority course context."
+        )
+        resources_help.setWordWrap(True)
+        resources_layout.addWidget(resources_help)
+
+        self.resource_list = QListWidget()
+        self.resource_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.resource_list.setMinimumHeight(120)
+        resources_layout.addWidget(self.resource_list)
+
+        resource_buttons = QHBoxLayout()
+        self.add_resource_button = QPushButton("+ Add Files…")
+        self.remove_resource_button = QPushButton("Remove Selected")
+        self.clear_resources_button = QPushButton("Clear All")
+        self.manage_existing_resources_button = QPushButton("Manage Existing Lecture…")
+        self.add_resource_button.clicked.connect(self.add_resource_files)
+        self.remove_resource_button.clicked.connect(self.remove_selected_resources)
+        self.clear_resources_button.clicked.connect(self.clear_resources)
+        self.manage_existing_resources_button.clicked.connect(self.manage_existing_lecture_resources)
+        resource_buttons.addWidget(self.add_resource_button)
+        resource_buttons.addWidget(self.remove_resource_button)
+        resource_buttons.addWidget(self.clear_resources_button)
+        resource_buttons.addWidget(self.manage_existing_resources_button)
+        resources_layout.addLayout(resource_buttons)
+
+        self.resource_status_label = QLabel("0 primary resources selected")
+        self.resource_status_label.setWordWrap(True)
+        resources_layout.addWidget(self.resource_status_label)
+        layout.addWidget(resources_group)
 
         monitor_group = QGroupBox("Recording")
         monitor_layout = QVBoxLayout(monitor_group)
@@ -258,6 +442,17 @@ class RecorderWindow(QMainWindow):
             raise RuntimeError("No course is selected.")
         return str(data[0]), str(data[1])
 
+    def _course_changed(self) -> None:
+        self._refresh_sequence()
+        # Preserve the user's selected file list when changing courses. The
+        # files are re-resolved into the new course instead of being silently
+        # deleted, matching the accumulative attachment contract.
+        if len(self._resource_selection) > 0 and self.resource_binding_service is not None:
+            self._prepared_resources.clear()
+            self._resource_errors.clear()
+            self._refresh_resource_list()
+            self._prepare_resource_paths(self._resource_selection.paths())
+
     def _refresh_sequence(self) -> None:
         if self.course_combo.count() == 0:
             return
@@ -266,6 +461,220 @@ class RecorderWindow(QMainWindow):
             self.sequence_spin.setValue(self.controller.next_sequence(course_code, term))
         except Exception as exc:
             self.statusBar().showMessage(f"Could not determine next sequence: {exc}")
+
+    def _refresh_resource_list(self) -> None:
+        selected_keys = {
+            normalized_path_key(item.data(Qt.ItemDataRole.UserRole))
+            for item in self.resource_list.selectedItems()
+            if item.data(Qt.ItemDataRole.UserRole)
+        }
+        self.resource_list.clear()
+        ready = 0
+        for selected in self._resource_selection.items():
+            key = normalized_path_key(selected.path)
+            prepared = self._prepared_resources.get(key)
+            error = self._resource_errors.get(key)
+            if error:
+                prefix = "⚠"
+            elif prepared is not None:
+                prefix = "✓"
+                ready += 1
+            else:
+                prefix = "…"
+            item = QListWidgetItem(f"{prefix} {selected.display_name}")
+            item.setData(Qt.ItemDataRole.UserRole, selected.path)
+            tooltip = selected.path
+            if prepared is not None:
+                tooltip += f"\nPRIMARY resource: {prepared.resource_pk}\nVersion: {prepared.version_pk}"
+            if error:
+                tooltip += f"\nError: {error}"
+            item.setToolTip(tooltip)
+            self.resource_list.addItem(item)
+            if key in selected_keys:
+                item.setSelected(True)
+        total = len(self._resource_selection)
+        if total == 0:
+            self.resource_status_label.setText("0 primary resources selected")
+        elif ready == total:
+            self.resource_status_label.setText(
+                f"{total} primary resource(s) ready · selections persist until you remove them"
+            )
+        else:
+            failed = len(self._resource_errors)
+            self.resource_status_label.setText(
+                f"{total} selected · {ready} ready · {failed} failed/pending"
+            )
+        self._update_start_enabled()
+
+    def _update_start_enabled(self) -> None:
+        if self.controller.is_active:
+            return
+        preparing = self._resource_thread is not None and self._resource_thread.isRunning()
+        all_ready = all(
+            normalized_path_key(path) in self._prepared_resources
+            for path in self._resource_selection.paths()
+        ) and not self._resource_errors
+        self.start_button.setEnabled(
+            self.device_combo.count() > 0 and not preparing and all_ready
+        )
+
+    def add_resource_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Add Lecture Resources",
+            "",
+            "Supported lecture resources (*.pdf *.pptx *.ipynb *.docx *.csv *.xlsx);;All files (*)",
+        )
+        if not paths:
+            return
+        added = self._resource_selection.add_paths(paths)
+        self._refresh_resource_list()
+        if added:
+            self._prepare_resource_paths(tuple(item.path for item in added))
+
+    def _prepare_resource_paths(self, paths: tuple[str, ...]) -> None:
+        if not paths:
+            return
+        if self.resource_binding_service is None:
+            for path in paths:
+                self._resource_errors[normalized_path_key(path)] = "Resource binding service unavailable"
+            self._refresh_resource_list()
+            return
+        if self._resource_thread is not None and self._resource_thread.isRunning():
+            QMessageBox.information(
+                self,
+                "Resources are being prepared",
+                "Wait for the current resource preparation to finish, then add more files. "
+                "Existing selections have not been removed.",
+            )
+            return
+        course_code, term = self._selected_course()
+        self.add_resource_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.course_combo.setEnabled(False)
+        self.statusBar().showMessage("Preparing lecture resources")
+        self._resource_thread_paths = tuple(paths)
+        thread = ResourcePreparationThread(
+            service=self.resource_binding_service,
+            course_code=course_code,
+            term=term,
+            paths=tuple(paths),
+            parent=self,
+        )
+        thread.succeeded.connect(self._resource_prepare_succeeded)
+        thread.failed.connect(self._resource_prepare_failed)
+        thread.finished.connect(self._resource_prepare_finished)
+        self._resource_thread = thread
+        thread.start()
+
+    def _resource_prepare_succeeded(self, prepared) -> None:
+        for item in prepared:
+            key = normalized_path_key(item.path)
+            # File may have been removed while a prior batch was being prepared.
+            if key not in {normalized_path_key(path) for path in self._resource_selection.paths()}:
+                continue
+            self._prepared_resources[key] = item
+            self._resource_errors.pop(key, None)
+        self._refresh_resource_list()
+        self.statusBar().showMessage("Lecture resources ready")
+
+    def _resource_prepare_failed(self, message: str) -> None:
+        for path in getattr(self, "_resource_thread_paths", ()):  # keep failed files visible
+            key = normalized_path_key(path)
+            if key not in self._prepared_resources:
+                self._resource_errors[key] = message
+        self._refresh_resource_list()
+        self.statusBar().showMessage("Lecture resource preparation failed")
+        QMessageBox.critical(self, "Lecture resource preparation failed", message)
+
+    def _resource_prepare_finished(self) -> None:
+        self.add_resource_button.setEnabled(not self.controller.is_active)
+        self.course_combo.setEnabled(not self.controller.is_active)
+        if self._resource_thread is not None:
+            self._resource_thread.deleteLater()
+        self._resource_thread = None
+        self._resource_thread_paths = ()
+        self._update_start_enabled()
+
+    def remove_selected_resources(self) -> None:
+        paths = [
+            item.data(Qt.ItemDataRole.UserRole)
+            for item in self.resource_list.selectedItems()
+            if item.data(Qt.ItemDataRole.UserRole)
+        ]
+        if not paths:
+            return
+        self._resource_selection.remove_paths(paths)
+        for path in paths:
+            key = normalized_path_key(path)
+            self._prepared_resources.pop(key, None)
+            self._resource_errors.pop(key, None)
+        self._refresh_resource_list()
+
+    def clear_resources(self) -> None:
+        if len(self._resource_selection) == 0:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Clear lecture resources",
+            "Remove all files from the current lecture-resource selection?\n\n"
+            "The registered course resources themselves will not be deleted.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._resource_selection.clear()
+        self._prepared_resources.clear()
+        self._resource_errors.clear()
+        self._refresh_resource_list()
+
+    def manage_existing_lecture_resources(self) -> None:
+        if self.resource_binding_service is None:
+            return
+        lecture_id, ok = QInputDialog.getText(
+            self,
+            "Manage Existing Lecture Resources",
+            "Lecture ID:",
+        )
+        if not ok or not lecture_id.strip():
+            return
+        lecture_id = lecture_id.strip()
+        try:
+            # Validate before opening the editor.
+            self.resource_binding_service.list_bound(lecture_id)
+            dialog = ExistingLectureResourceDialog(
+                service=self.resource_binding_service,
+                lecture_id=lecture_id,
+                parent=self,
+            )
+            dialog.exec()
+        except Exception as exc:
+            QMessageBox.critical(self, "Could not open lecture resources", str(exc))
+
+    def _current_prepared_resources(self) -> tuple[PreparedLectureResource, ...]:
+        output: list[PreparedLectureResource] = []
+        for path in self._resource_selection.paths():
+            item = self._prepared_resources.get(normalized_path_key(path))
+            if item is None:
+                raise RuntimeError(
+                    "One or more selected lecture resources are not ready. "
+                    "Wait for preparation or remove the failed item."
+                )
+            output.append(item)
+        return tuple(output)
+
+    def _bind_current_resources(self, lecture_id: str) -> int:
+        if self.resource_binding_service is None:
+            return 0
+        prepared = self._current_prepared_resources()
+        if not prepared:
+            return 0
+        bindings = self.resource_binding_service.bind_prepared(
+            lecture_id=lecture_id,
+            prepared=prepared,
+        )
+        return len(bindings)
 
     def refresh_devices(self) -> None:
         if self.controller.is_active:
@@ -338,7 +747,14 @@ class RecorderWindow(QMainWindow):
         self.sequence_spin.setEnabled(not active)
         self.device_combo.setEnabled(not active)
         self.refresh_devices_button.setEnabled(not active)
-        self.start_button.setEnabled(not active and self.device_combo.count() > 0)
+        self.add_resource_button.setEnabled(not active)
+        self.remove_resource_button.setEnabled(not active)
+        self.clear_resources_button.setEnabled(not active)
+        self.manage_existing_resources_button.setEnabled(not active)
+        if not active:
+            self._update_start_enabled()
+        else:
+            self.start_button.setEnabled(False)
         self.pause_button.setEnabled(active and not paused)
         self.resume_button.setEnabled(active and paused)
         self.stop_button.setEnabled(active)
@@ -348,6 +764,11 @@ class RecorderWindow(QMainWindow):
 
     def start_recording(self) -> None:
         try:
+            if self._resource_thread is not None and self._resource_thread.isRunning():
+                raise RuntimeError("Lecture resources are still being prepared.")
+            if self._resource_errors:
+                raise RuntimeError("Resolve or remove failed lecture resources before recording.")
+            prepared = self._current_prepared_resources()
             course_code, term = self._selected_course()
             qdate = self.date_edit.date()
             lecture_date = date(qdate.year(), qdate.month(), qdate.day())
@@ -362,10 +783,28 @@ class RecorderWindow(QMainWindow):
                 lecture_date=lecture_date,
                 device_selector=int(device_id),
             )
+            bound_count = 0
+            if prepared and self.resource_binding_service is not None:
+                try:
+                    bound_count = len(
+                        self.resource_binding_service.bind_prepared(
+                            lecture_id=session.lecture_id,
+                            prepared=prepared,
+                        )
+                    )
+                except Exception as bind_exc:
+                    # Never sacrifice the newly started audio capture because a
+                    # metadata binding failed. The user can bind it later via CLI.
+                    QMessageBox.warning(
+                        self,
+                        "Recording started, resource binding needs attention",
+                        f"Audio recording is active, but LectureVault could not bind the selected resources.\n\n{bind_exc}",
+                    )
             self._paused = False
             self._set_recording_controls(active=True, paused=False)
             self.last_event_label.setText(
-                f"Recording {session.lecture_id} with device {session.device.device_id}."
+                f"Recording {session.lecture_id} with device {session.device.device_id} · "
+                f"PRIMARY resources={bound_count}."
             )
             self.statusBar().showMessage("Recording")
         except Exception as exc:
@@ -452,6 +891,10 @@ class RecorderWindow(QMainWindow):
             self.start_button.setEnabled(False)
             self.import_audio_button.setEnabled(False)
             self.auto_process_checkbox.setEnabled(False)
+            self.add_resource_button.setEnabled(False)
+            self.remove_resource_button.setEnabled(False)
+            self.clear_resources_button.setEnabled(False)
+            self.manage_existing_resources_button.setEnabled(False)
         else:
             self.course_combo.setEnabled(True)
             self.date_edit.setEnabled(True)
@@ -460,6 +903,10 @@ class RecorderWindow(QMainWindow):
             self.refresh_devices_button.setEnabled(True)
             self.auto_process_checkbox.setEnabled(self.audio_processor is not None)
             self.import_audio_button.setEnabled(self.audio_importer is not None)
+            self.add_resource_button.setEnabled(True)
+            self.remove_resource_button.setEnabled(True)
+            self.clear_resources_button.setEnabled(True)
+            self.manage_existing_resources_button.setEnabled(True)
             self._set_recording_controls(active=False)
 
     def _audio_processing_succeeded(self, result: AudioProcessingResult) -> None:
@@ -526,6 +973,16 @@ class RecorderWindow(QMainWindow):
             QMessageBox.critical(self, "Import could not start", str(exc))
 
     def _audio_import_succeeded(self, result: ExternalAudioImportResult) -> None:
+        bound_count = 0
+        if self.resource_binding_service is not None:
+            try:
+                bound_count = self._bind_current_resources(result.lecture.lecture_id)
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "Audio imported, resource binding needs attention",
+                    f"The recording was imported successfully, but its selected resources were not bound.\n\n{exc}",
+                )
         processing = result.audio_processing
         extra = ""
         if processing is not None:
@@ -533,7 +990,8 @@ class RecorderWindow(QMainWindow):
         if result.processing_error:
             extra += f" · Stage 3 needs retry: {result.processing_error}"
         self.last_event_label.setText(
-            f"Imported {result.lecture.lecture_id} from {result.source_format.upper()}{extra}"
+            f"Imported {result.lecture.lecture_id} from {result.source_format.upper()} · "
+            f"PRIMARY resources={bound_count}{extra}"
         )
         self.statusBar().showMessage(
             "External audio import complete" if not result.processing_error else "Import complete; Stage 3 processing needs attention"
@@ -558,6 +1016,14 @@ class RecorderWindow(QMainWindow):
         self.input_meter.setValue(int(round(self.controller.input_level * 100)))
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API name
+        if self._resource_thread is not None and self._resource_thread.isRunning():
+            QMessageBox.information(
+                self,
+                "Lecture resources are being prepared",
+                "Wait for resource preparation to finish before closing LectureVault.",
+            )
+            event.ignore()
+            return
         if self._import_thread is not None and self._import_thread.isRunning():
             QMessageBox.information(
                 self,
@@ -620,11 +1086,17 @@ def run_recorder_gui(
         repository=repository,
         audio_processor=audio_processor,
     )
+    resource_binding_service = LectureResourceBindingService(
+        app_config=app_config,
+        repository=repository,
+        courses=courses,
+    )
     window = RecorderWindow(
         controller=controller,
         courses=courses,
         audio_processor=audio_processor,
         audio_importer=audio_importer,
+        resource_binding_service=resource_binding_service,
     )
     window.show()
     return int(app.exec())

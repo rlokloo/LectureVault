@@ -74,6 +74,37 @@ class VisualGroundingConfig:
 
 
 @dataclass(frozen=True)
+class CourseLexiconConfig:
+    extractor_version: str = "stage611-v1"
+    max_ngram: int = 4
+    min_score: float = 4.0
+    min_occurrences: int = 2
+    max_terms: int = 500
+    include_visual_analysis: bool = True
+    keyword_limit: int = 40
+
+
+@dataclass(frozen=True)
+class SemanticRoutingConfig:
+    enabled_by_default: bool = False
+    provider: str = "openai"
+    model: str = "gpt-5.6-luna"
+    api_key_env: str = "OPENAI_API_KEY"
+    timeout_sec: float = 120.0
+    max_retries: int = 2
+    reasoning_effort: str = "low"
+    prompt_version: str = "stage623-semantic-v4"
+    max_candidates: int = 160
+    transcript_max_chars: int = 60_000
+    evidence_per_candidate: int = 3
+    evidence_excerpt_chars: int = 360
+    cache_enabled: bool = True
+    input_price_per_million_usd: float = 0.20
+    output_price_per_million_usd: float = 1.20
+    pricing_version: str = "2026-09-14"
+
+
+@dataclass(frozen=True)
 class TranscriptionConfig:
     provider: str = "openai"
     model: str = "gpt-transcribe"
@@ -94,6 +125,8 @@ class AppConfig:
     audio_processing: AudioProcessingConfig = field(default_factory=AudioProcessingConfig)
     resource_ingestion: ResourceIngestionConfig = field(default_factory=ResourceIngestionConfig)
     visual_grounding: VisualGroundingConfig = field(default_factory=VisualGroundingConfig)
+    course_lexicon: CourseLexiconConfig = field(default_factory=CourseLexiconConfig)
+    semantic_routing: SemanticRoutingConfig = field(default_factory=SemanticRoutingConfig)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
 
 
@@ -111,6 +144,9 @@ class CourseConfig:
     current_week: int | None = None
     primary_language: str = "en"
     expected_languages: tuple[str, ...] = ("en", "ko")
+    stt_reviewed_terms: tuple[str, ...] = ()
+    stt_reviewed_acronyms: tuple[str, ...] = ()
+    stt_blocked_terms: tuple[str, ...] = ()
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -140,6 +176,8 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
     audio_raw = raw.get("audio_processing", {})
     resource_raw = raw.get("resource_ingestion", {})
     visual_raw = raw.get("visual_grounding", {})
+    lexicon_raw = raw.get("course_lexicon", {})
+    semantic_raw = raw.get("semantic_routing", {})
     transcription_raw = raw.get("transcription", {})
 
     # app.yaml is expected under <project_root>/config/app.yaml.
@@ -205,6 +243,33 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             output_price_per_million_usd=float(visual_raw.get("output_price_per_million_usd", 12.0)),
             pricing_version=str(visual_raw.get("pricing_version", "2026-09-13")),
         ),
+        course_lexicon=CourseLexiconConfig(
+            extractor_version=str(lexicon_raw.get("extractor_version", "stage611-v1")),
+            max_ngram=int(lexicon_raw.get("max_ngram", 4)),
+            min_score=float(lexicon_raw.get("min_score", 4.0)),
+            min_occurrences=int(lexicon_raw.get("min_occurrences", 2)),
+            max_terms=int(lexicon_raw.get("max_terms", 500)),
+            include_visual_analysis=bool(lexicon_raw.get("include_visual_analysis", True)),
+            keyword_limit=int(lexicon_raw.get("keyword_limit", 40)),
+        ),
+        semantic_routing=SemanticRoutingConfig(
+            enabled_by_default=bool(semantic_raw.get("enabled_by_default", False)),
+            provider=str(semantic_raw.get("provider", "openai")),
+            model=str(semantic_raw.get("model", "gpt-5.6-luna")),
+            api_key_env=str(semantic_raw.get("api_key_env", "OPENAI_API_KEY")),
+            timeout_sec=float(semantic_raw.get("timeout_sec", 120.0)),
+            max_retries=int(semantic_raw.get("max_retries", 2)),
+            reasoning_effort=str(semantic_raw.get("reasoning_effort", "low")),
+            prompt_version=str(semantic_raw.get("prompt_version", "stage623-semantic-v4")),
+            max_candidates=int(semantic_raw.get("max_candidates", 160)),
+            transcript_max_chars=int(semantic_raw.get("transcript_max_chars", 60_000)),
+            evidence_per_candidate=int(semantic_raw.get("evidence_per_candidate", 3)),
+            evidence_excerpt_chars=int(semantic_raw.get("evidence_excerpt_chars", 360)),
+            cache_enabled=bool(semantic_raw.get("cache_enabled", True)),
+            input_price_per_million_usd=float(semantic_raw.get("input_price_per_million_usd", 0.20)),
+            output_price_per_million_usd=float(semantic_raw.get("output_price_per_million_usd", 1.20)),
+            pricing_version=str(semantic_raw.get("pricing_version", "2026-09-14")),
+        ),
         transcription=TranscriptionConfig(
             provider=str(transcription_raw.get("provider", "openai")),
             model=str(transcription_raw.get("model", "gpt-transcribe")),
@@ -218,6 +283,16 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             prompt_version=str(transcription_raw.get("prompt_version", "stage4-context-v1")),
         ),
     )
+
+
+def _lexicon_review_values(item: dict[str, Any], key: str) -> tuple[str, ...]:
+    policy = item.get("stt_lexicon", {})
+    if not isinstance(policy, dict):
+        raise ConfigError("stt_lexicon must be a mapping")
+    values = policy.get(key, [])
+    if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
+        raise ConfigError(f"stt_lexicon.{key} must be a list of non-empty strings")
+    return tuple(dict.fromkeys(v.strip() for v in values))
 
 
 def load_courses_config(path: str | Path = "config/courses.yaml") -> list[CourseConfig]:
@@ -251,6 +326,9 @@ def load_courses_config(path: str | Path = "config/courses.yaml") -> list[Course
             )
 
         course = CourseConfig(
+            stt_reviewed_terms=_lexicon_review_values(item, "reviewed_terms"),
+            stt_reviewed_acronyms=_lexicon_review_values(item, "reviewed_acronyms"),
+            stt_blocked_terms=_lexicon_review_values(item, "blocked_terms"),
             code=str(item["code"]).strip().upper(),
             slug=str(item["slug"]).strip(),
             term=str(item["term"]).strip().upper(),

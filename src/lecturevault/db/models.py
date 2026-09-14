@@ -179,6 +179,18 @@ class ResourceVersion:
 
 
 @dataclass(frozen=True)
+class LectureResourceBinding:
+    binding_pk: str
+    lecture_pk: str
+    resource_pk: str
+    version_pk: str
+    role: str
+    selected_by: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
 class ResourceBlock:
     block_pk: str
     version_pk: str
@@ -225,4 +237,61 @@ class ResourceVisualAnalysis:
     output_tokens: int | None
     estimated_cost: float
     status: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class CourseLexiconBuild:
+    build_pk: str
+    course_pk: str
+    input_hash: str
+    extractor_version: str
+    artifact_path: str
+    term_count: int
+    alias_count: int
+    evidence_count: int
+    visual_analysis_count: int
+    created_at: str
+
+
+@dataclass(frozen=True)
+class CourseLexiconTerm:
+    term_pk: str
+    build_pk: str
+    course_pk: str
+    canonical_term: str
+    normalized_term: str
+    term_type: str
+    score: float
+    occurrence_count: int
+    resource_count: int
+    visual_support_count: int
+    status: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class CourseLexiconAlias:
+    alias_pk: str
+    term_pk: str
+    alias: str
+    normalized_alias: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class CourseLexiconEvidence:
+    evidence_pk: str
+    term_pk: str
+    source_type: str
+    resource_pk: str | None
+    version_pk: str | None
+    block_pk: str | None
+    visual_pk: str | None
+    analysis_pk: str | None
+    resource_type: str | None
+    resource_name: str | None
+    locator_json: str
+    matched_text: str
+    weight: float
     created_at: str

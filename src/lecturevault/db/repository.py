@@ -29,9 +29,14 @@ from .models import (
     Resource,
     ResourceBlock,
     ResourceVersion,
+    LectureResourceBinding,
     ResourceVisual,
     ResourceVisualAnalysis,
     TranscriptSegment,
+    CourseLexiconBuild,
+    CourseLexiconTerm,
+    CourseLexiconAlias,
+    CourseLexiconEvidence,
 )
 
 
@@ -85,6 +90,10 @@ def _row_to_resource_version(row: sqlite3.Row) -> ResourceVersion:
     return ResourceVersion(**dict(row))
 
 
+def _row_to_lecture_resource_binding(row: sqlite3.Row) -> LectureResourceBinding:
+    return LectureResourceBinding(**dict(row))
+
+
 def _row_to_resource_block(row: sqlite3.Row) -> ResourceBlock:
     return ResourceBlock(**dict(row))
 
@@ -107,6 +116,22 @@ def _row_to_model_run(row: sqlite3.Row) -> ModelRun:
 
 def _row_to_cost_usage(row: sqlite3.Row) -> CostUsage:
     return CostUsage(**dict(row))
+
+
+def _row_to_lexicon_build(row: sqlite3.Row) -> CourseLexiconBuild:
+    return CourseLexiconBuild(**dict(row))
+
+
+def _row_to_lexicon_term(row: sqlite3.Row) -> CourseLexiconTerm:
+    return CourseLexiconTerm(**dict(row))
+
+
+def _row_to_lexicon_alias(row: sqlite3.Row) -> CourseLexiconAlias:
+    return CourseLexiconAlias(**dict(row))
+
+
+def _row_to_lexicon_evidence(row: sqlite3.Row) -> CourseLexiconEvidence:
+    return CourseLexiconEvidence(**dict(row))
 
 
 class LectureVaultRepository:
@@ -1048,6 +1073,21 @@ class LectureVaultRepository:
         finally:
             conn.close()
 
+    def get_resource_by_path(self, *, course_pk: str, file_path_or_url: str) -> Resource | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                """
+                SELECT * FROM resources
+                WHERE course_pk = ? AND file_path_or_url = ?
+                ORDER BY created_at LIMIT 1
+                """,
+                (course_pk, str(file_path_or_url)),
+            ).fetchone()
+            return _row_to_resource(row) if row else None
+        finally:
+            conn.close()
+
     def get_resource_version_by_hash(
         self, resource_pk: str, sha256: str, *, parser_version: str | None = None
     ) -> ResourceVersion | None:
@@ -1071,12 +1111,186 @@ class LectureVaultRepository:
         conn = open_connection(self.db_path)
         try:
             row = conn.execute(
-                "SELECT * FROM resource_versions WHERE resource_pk = ? ORDER BY created_at DESC LIMIT 1",
+                "SELECT * FROM resource_versions WHERE resource_pk = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (resource_pk,),
             ).fetchone()
             return _row_to_resource_version(row) if row else None
         finally:
             conn.close()
+
+    def get_resource_version(self, version_pk: str) -> ResourceVersion | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM resource_versions WHERE version_pk = ?",
+                (version_pk,),
+            ).fetchone()
+            return _row_to_resource_version(row) if row else None
+        finally:
+            conn.close()
+
+    def list_bound_resource_versions_for_course(self, course_pk: str) -> list[ResourceVersion]:
+        """Read distinct pinned PRIMARY versions, including non-latest versions."""
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT rv.* FROM resource_versions rv
+                JOIN lecture_resource_bindings b ON b.version_pk = rv.version_pk
+                    AND b.resource_pk = rv.resource_pk
+                JOIN lectures l ON l.lecture_pk = b.lecture_pk
+                JOIN resources r ON r.resource_pk = rv.resource_pk
+                WHERE l.course_pk = ? AND r.course_pk = ? AND b.role = 'PRIMARY'
+                ORDER BY rv.resource_pk, rv.version_pk
+                """, (course_pk, course_pk),
+            ).fetchall()
+            return [_row_to_resource_version(row) for row in rows]
+        finally:
+            conn.close()
+
+    def find_resource_version_by_sha_for_course(
+        self,
+        *,
+        course_pk: str,
+        sha256: str,
+    ) -> tuple[Resource, ResourceVersion] | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                """
+                SELECT r.resource_pk AS r_resource_pk, r.course_pk AS r_course_pk,
+                       r.resource_type AS r_resource_type, r.file_path_or_url AS r_file_path_or_url,
+                       r.file_name AS r_file_name, r.mime_type AS r_mime_type,
+                       r.sha256 AS r_sha256, r.parse_status AS r_parse_status,
+                       r.indexed_at AS r_indexed_at, r.created_at AS r_created_at,
+                       rv.*
+                FROM resource_versions rv
+                JOIN resources r ON r.resource_pk = rv.resource_pk
+                WHERE r.course_pk = ? AND rv.sha256 = ?
+                  AND rv.parse_status IN ('PARSED', 'PARSED_WITH_WARNING')
+                ORDER BY rv.created_at DESC
+                LIMIT 1
+                """,
+                (course_pk, sha256.lower()),
+            ).fetchone()
+            if row is None:
+                return None
+            resource = Resource(
+                resource_pk=row["r_resource_pk"],
+                course_pk=row["r_course_pk"],
+                resource_type=row["r_resource_type"],
+                file_path_or_url=row["r_file_path_or_url"],
+                file_name=row["r_file_name"],
+                mime_type=row["r_mime_type"],
+                sha256=row["r_sha256"],
+                parse_status=row["r_parse_status"],
+                indexed_at=row["r_indexed_at"],
+                created_at=row["r_created_at"],
+            )
+            version = ResourceVersion(
+                version_pk=row["version_pk"],
+                resource_pk=row["resource_pk"],
+                sha256=row["sha256"],
+                preserved_path=row["preserved_path"],
+                file_size=row["file_size"],
+                parser_name=row["parser_name"],
+                parser_version=row["parser_version"],
+                parse_status=row["parse_status"],
+                parsed_artifact_path=row["parsed_artifact_path"],
+                warning_count=row["warning_count"],
+                created_at=row["created_at"],
+                indexed_at=row["indexed_at"],
+            )
+            return resource, version
+        finally:
+            conn.close()
+
+    def upsert_lecture_resource_binding(
+        self,
+        *,
+        lecture_pk: str,
+        resource_pk: str,
+        version_pk: str,
+        role: str = "PRIMARY",
+        selected_by: str = "USER",
+    ) -> LectureResourceBinding:
+        now = utc_now_iso()
+        role_u = role.strip().upper()
+        selected_u = selected_by.strip().upper()
+        if role_u not in {"PRIMARY"}:
+            raise ValueError(f"Unsupported resource binding role: {role}")
+        with transaction(self.db_path) as conn:
+            lecture = conn.execute(
+                "SELECT course_pk FROM lectures WHERE lecture_pk = ?", (lecture_pk,)
+            ).fetchone()
+            if lecture is None:
+                raise KeyError(f"Lecture not found: {lecture_pk}")
+            resource = conn.execute(
+                "SELECT course_pk FROM resources WHERE resource_pk = ?", (resource_pk,)
+            ).fetchone()
+            if resource is None:
+                raise KeyError(f"Resource not found: {resource_pk}")
+            if lecture["course_pk"] != resource["course_pk"]:
+                raise ValueError("Lecture and resource must belong to the same course.")
+            version = conn.execute(
+                "SELECT resource_pk FROM resource_versions WHERE version_pk = ?", (version_pk,)
+            ).fetchone()
+            if version is None or version["resource_pk"] != resource_pk:
+                raise ValueError("Resource version does not belong to the selected resource.")
+            row = conn.execute(
+                "SELECT * FROM lecture_resource_bindings WHERE lecture_pk = ? AND resource_pk = ?",
+                (lecture_pk, resource_pk),
+            ).fetchone()
+            if row is None:
+                binding_pk = new_pk("binding")
+                conn.execute(
+                    """
+                    INSERT INTO lecture_resource_bindings(
+                        binding_pk, lecture_pk, resource_pk, version_pk,
+                        role, selected_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (binding_pk, lecture_pk, resource_pk, version_pk, role_u, selected_u, now, now),
+                )
+            else:
+                binding_pk = row["binding_pk"]
+                conn.execute(
+                    """
+                    UPDATE lecture_resource_bindings
+                    SET version_pk = ?, role = ?, selected_by = ?, updated_at = ?
+                    WHERE binding_pk = ?
+                    """,
+                    (version_pk, role_u, selected_u, now, binding_pk),
+                )
+            updated = conn.execute(
+                "SELECT * FROM lecture_resource_bindings WHERE binding_pk = ?",
+                (binding_pk,),
+            ).fetchone()
+            assert updated is not None
+            return _row_to_lecture_resource_binding(updated)
+
+    def list_lecture_resource_bindings(self, lecture_pk: str) -> list[LectureResourceBinding]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT * FROM lecture_resource_bindings
+                WHERE lecture_pk = ?
+                ORDER BY created_at, binding_pk
+                """,
+                (lecture_pk,),
+            ).fetchall()
+            return [_row_to_lecture_resource_binding(row) for row in rows]
+        finally:
+            conn.close()
+
+    def delete_lecture_resource_binding(self, *, lecture_pk: str, resource_pk: str) -> bool:
+        with transaction(self.db_path) as conn:
+            cur = conn.execute(
+                "DELETE FROM lecture_resource_bindings WHERE lecture_pk = ? AND resource_pk = ?",
+                (lecture_pk, resource_pk),
+            )
+            return cur.rowcount > 0
 
     def create_resource_version(
         self,
@@ -1360,5 +1574,241 @@ class LectureVaultRepository:
                 (visual_pk,),
             ).fetchall()
             return [_row_to_resource_visual_analysis(row) for row in rows]
+        finally:
+            conn.close()
+
+    def get_course_lexicon_build(
+        self,
+        *,
+        course_pk: str,
+        input_hash: str,
+        extractor_version: str,
+    ) -> CourseLexiconBuild | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                """
+                SELECT * FROM course_lexicon_builds
+                WHERE course_pk = ? AND input_hash = ? AND extractor_version = ?
+                ORDER BY created_at DESC, rowid DESC LIMIT 1
+                """,
+                (course_pk, input_hash, extractor_version),
+            ).fetchone()
+            return _row_to_lexicon_build(row) if row else None
+        finally:
+            conn.close()
+
+    def get_latest_course_lexicon_build(self, course_pk: str) -> CourseLexiconBuild | None:
+        from lecturevault.lexicon.cache_head import active_build_key
+
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                """
+                SELECT * FROM course_lexicon_builds
+                WHERE course_pk = ?
+                ORDER BY created_at DESC, rowid DESC LIMIT 1
+                """,
+                (course_pk,),
+            ).fetchone()
+            if row is not None:
+                active_pk = active_build_key(row["artifact_path"], course_pk)
+                if active_pk:
+                    active_row = conn.execute(
+                        "SELECT * FROM course_lexicon_builds WHERE course_pk = ? AND build_pk = ?",
+                        (course_pk, active_pk),
+                    ).fetchone()
+                    if active_row is None:
+                        raise RuntimeError("Active lexicon head references an unavailable build")
+                    row = active_row
+            return _row_to_lexicon_build(row) if row else None
+        finally:
+            conn.close()
+
+    def upsert_course_lexicon_build(
+        self,
+        *,
+        course_pk: str,
+        input_hash: str,
+        extractor_version: str,
+        artifact_path: str | Path,
+        term_count: int,
+        alias_count: int,
+        evidence_count: int,
+        visual_analysis_count: int,
+    ) -> CourseLexiconBuild:
+        now = utc_now_iso()
+        artifact = str(Path(artifact_path).resolve())
+        with transaction(self.db_path) as conn:
+            existing = conn.execute(
+                """
+                SELECT build_pk FROM course_lexicon_builds
+                WHERE course_pk = ? AND input_hash = ? AND extractor_version = ?
+                """,
+                (course_pk, input_hash, extractor_version),
+            ).fetchone()
+            if existing is None:
+                build_pk = new_pk("lexbuild")
+                conn.execute(
+                    """
+                    INSERT INTO course_lexicon_builds(
+                        build_pk, course_pk, input_hash, extractor_version, artifact_path,
+                        term_count, alias_count, evidence_count, visual_analysis_count, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        build_pk, course_pk, input_hash, extractor_version, artifact,
+                        int(term_count), int(alias_count), int(evidence_count),
+                        int(visual_analysis_count), now,
+                    ),
+                )
+            else:
+                build_pk = existing["build_pk"]
+                conn.execute(
+                    """
+                    UPDATE course_lexicon_builds
+                    SET artifact_path = ?, term_count = ?, alias_count = ?, evidence_count = ?,
+                        visual_analysis_count = ?
+                    WHERE build_pk = ?
+                    """,
+                    (
+                        artifact, int(term_count), int(alias_count), int(evidence_count),
+                        int(visual_analysis_count), build_pk,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM course_lexicon_builds WHERE build_pk = ?", (build_pk,)
+            ).fetchone()
+            assert row is not None
+            return _row_to_lexicon_build(row)
+
+    def replace_course_lexicon_terms(
+        self,
+        *,
+        build_pk: str,
+        course_pk: str,
+        terms: list[dict],
+    ) -> list[CourseLexiconTerm]:
+        import json
+
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            conn.execute("DELETE FROM course_lexicon_terms WHERE build_pk = ?", (build_pk,))
+            result: list[CourseLexiconTerm] = []
+            for item in terms:
+                term_pk = new_pk("lexterm")
+                conn.execute(
+                    """
+                    INSERT INTO course_lexicon_terms(
+                        term_pk, build_pk, course_pk, canonical_term, normalized_term, term_type,
+                        score, occurrence_count, resource_count, visual_support_count, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        term_pk, build_pk, course_pk, str(item["canonical_term"]),
+                        str(item["normalized_term"]), str(item["term_type"]), float(item["score"]),
+                        int(item["occurrence_count"]), int(item["resource_count"]),
+                        int(item["visual_support_count"]), str(item.get("status", "ACTIVE")), now,
+                    ),
+                )
+                for alias in item.get("aliases") or []:
+                    normalized_alias = str(alias.get("normalized_alias") or "").strip()
+                    if not normalized_alias:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO course_lexicon_aliases(
+                            alias_pk, term_pk, alias, normalized_alias, created_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (new_pk("lexalias"), term_pk, str(alias["alias"]), normalized_alias, now),
+                    )
+                for evidence in item.get("evidence") or []:
+                    conn.execute(
+                        """
+                        INSERT INTO course_lexicon_evidence(
+                            evidence_pk, term_pk, source_type, resource_pk, version_pk, block_pk,
+                            visual_pk, analysis_pk, resource_type, resource_name, locator_json,
+                            matched_text, weight, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_pk("lexev"), term_pk, str(evidence["source_type"]),
+                            evidence.get("resource_pk"), evidence.get("version_pk"), evidence.get("block_pk"),
+                            evidence.get("visual_pk"), evidence.get("analysis_pk"),
+                            evidence.get("resource_type"), evidence.get("resource_name"),
+                            json.dumps(evidence.get("locator") or {}, ensure_ascii=False, sort_keys=True, default=str),
+                            str(evidence["matched_text"]), float(evidence.get("weight", 1.0)), now,
+                        ),
+                    )
+                row = conn.execute(
+                    "SELECT * FROM course_lexicon_terms WHERE term_pk = ?", (term_pk,)
+                ).fetchone()
+                assert row is not None
+                result.append(_row_to_lexicon_term(row))
+            return result
+
+    def list_course_lexicon_terms(
+        self,
+        *,
+        course_pk: str,
+        build_pk: str | None = None,
+        min_score: float = 0.0,
+        limit: int | None = None,
+    ) -> list[CourseLexiconTerm]:
+        if build_pk is None:
+            build = self.get_latest_course_lexicon_build(course_pk)
+            if build is None:
+                return []
+            build_pk = build.build_pk
+        sql = """
+            SELECT * FROM course_lexicon_terms
+            WHERE course_pk = ? AND build_pk = ? AND score >= ? AND status = 'ACTIVE'
+            ORDER BY score DESC, resource_count DESC, occurrence_count DESC, canonical_term
+        """
+        params: list[object] = [course_pk, build_pk, float(min_score)]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(0, int(limit)))
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [_row_to_lexicon_term(row) for row in rows]
+        finally:
+            conn.close()
+
+    def get_course_lexicon_term(self, term_pk: str) -> CourseLexiconTerm | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM course_lexicon_terms WHERE term_pk = ?", (term_pk,)
+            ).fetchone()
+            return _row_to_lexicon_term(row) if row else None
+        finally:
+            conn.close()
+
+    def list_course_lexicon_aliases(self, term_pk: str) -> list[CourseLexiconAlias]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM course_lexicon_aliases WHERE term_pk = ? ORDER BY alias",
+                (term_pk,),
+            ).fetchall()
+            return [_row_to_lexicon_alias(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_course_lexicon_evidence(self, term_pk: str) -> list[CourseLexiconEvidence]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT * FROM course_lexicon_evidence
+                WHERE term_pk = ?
+                ORDER BY weight DESC, resource_name, created_at
+                """,
+                (term_pk,),
+            ).fetchall()
+            return [_row_to_lexicon_evidence(row) for row in rows]
         finally:
             conn.close()

@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 
 
 SCHEMA_SQL = """
@@ -125,6 +125,18 @@ CREATE TABLE IF NOT EXISTS resource_blocks (
     UNIQUE(version_pk, block_id)
 );
 
+CREATE TABLE IF NOT EXISTS lecture_resource_bindings (
+    binding_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    resource_pk TEXT NOT NULL REFERENCES resources(resource_pk) ON DELETE CASCADE,
+    version_pk TEXT NOT NULL REFERENCES resource_versions(version_pk) ON DELETE RESTRICT,
+    role TEXT NOT NULL DEFAULT 'PRIMARY',
+    selected_by TEXT NOT NULL DEFAULT 'USER',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(lecture_pk, resource_pk)
+);
+
 CREATE TABLE IF NOT EXISTS resource_visuals (
     visual_pk TEXT PRIMARY KEY,
     version_pk TEXT NOT NULL REFERENCES resource_versions(version_pk) ON DELETE CASCADE,
@@ -159,6 +171,62 @@ CREATE TABLE IF NOT EXISTS resource_visual_analyses (
     status TEXT NOT NULL,
     created_at TEXT NOT NULL,
     UNIQUE(visual_pk, provider, model, prompt_version, input_hash)
+);
+
+CREATE TABLE IF NOT EXISTS course_lexicon_builds (
+    build_pk TEXT PRIMARY KEY,
+    course_pk TEXT NOT NULL REFERENCES courses(course_pk) ON DELETE CASCADE,
+    input_hash TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    artifact_path TEXT NOT NULL,
+    term_count INTEGER NOT NULL DEFAULT 0 CHECK (term_count >= 0),
+    alias_count INTEGER NOT NULL DEFAULT 0 CHECK (alias_count >= 0),
+    evidence_count INTEGER NOT NULL DEFAULT 0 CHECK (evidence_count >= 0),
+    visual_analysis_count INTEGER NOT NULL DEFAULT 0 CHECK (visual_analysis_count >= 0),
+    created_at TEXT NOT NULL,
+    UNIQUE(course_pk, input_hash, extractor_version)
+);
+
+CREATE TABLE IF NOT EXISTS course_lexicon_terms (
+    term_pk TEXT PRIMARY KEY,
+    build_pk TEXT NOT NULL REFERENCES course_lexicon_builds(build_pk) ON DELETE CASCADE,
+    course_pk TEXT NOT NULL REFERENCES courses(course_pk) ON DELETE CASCADE,
+    canonical_term TEXT NOT NULL,
+    normalized_term TEXT NOT NULL,
+    term_type TEXT NOT NULL,
+    score REAL NOT NULL,
+    occurrence_count INTEGER NOT NULL DEFAULT 0 CHECK (occurrence_count >= 0),
+    resource_count INTEGER NOT NULL DEFAULT 0 CHECK (resource_count >= 0),
+    visual_support_count INTEGER NOT NULL DEFAULT 0 CHECK (visual_support_count >= 0),
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    created_at TEXT NOT NULL,
+    UNIQUE(build_pk, normalized_term)
+);
+
+CREATE TABLE IF NOT EXISTS course_lexicon_aliases (
+    alias_pk TEXT PRIMARY KEY,
+    term_pk TEXT NOT NULL REFERENCES course_lexicon_terms(term_pk) ON DELETE CASCADE,
+    alias TEXT NOT NULL,
+    normalized_alias TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(term_pk, normalized_alias)
+);
+
+CREATE TABLE IF NOT EXISTS course_lexicon_evidence (
+    evidence_pk TEXT PRIMARY KEY,
+    term_pk TEXT NOT NULL REFERENCES course_lexicon_terms(term_pk) ON DELETE CASCADE,
+    source_type TEXT NOT NULL,
+    resource_pk TEXT REFERENCES resources(resource_pk) ON DELETE SET NULL,
+    version_pk TEXT REFERENCES resource_versions(version_pk) ON DELETE SET NULL,
+    block_pk TEXT REFERENCES resource_blocks(block_pk) ON DELETE SET NULL,
+    visual_pk TEXT REFERENCES resource_visuals(visual_pk) ON DELETE SET NULL,
+    analysis_pk TEXT REFERENCES resource_visual_analyses(analysis_pk) ON DELETE SET NULL,
+    resource_type TEXT,
+    resource_name TEXT,
+    locator_json TEXT NOT NULL,
+    matched_text TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 1.0,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -315,6 +383,16 @@ CREATE INDEX IF NOT EXISTS idx_resource_visuals_importance
     ON resource_visuals(resource_pk, importance);
 CREATE INDEX IF NOT EXISTS idx_resource_visual_analyses_visual
     ON resource_visual_analyses(visual_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_course_lexicon_builds_course_created
+    ON course_lexicon_builds(course_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_course_lexicon_terms_build_score
+    ON course_lexicon_terms(build_pk, score DESC);
+CREATE INDEX IF NOT EXISTS idx_course_lexicon_terms_course_normalized
+    ON course_lexicon_terms(course_pk, normalized_term);
+CREATE INDEX IF NOT EXISTS idx_course_lexicon_aliases_normalized
+    ON course_lexicon_aliases(normalized_alias);
+CREATE INDEX IF NOT EXISTS idx_course_lexicon_evidence_term
+    ON course_lexicon_evidence(term_pk);
 CREATE INDEX IF NOT EXISTS idx_segments_lecture_level
     ON transcript_segments(lecture_pk, transcript_level);
 CREATE INDEX IF NOT EXISTS idx_ambiguities_lecture_status

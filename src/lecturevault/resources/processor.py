@@ -356,6 +356,32 @@ class ResourceIngestionProcessor:
                 f"Failed to parse {candidate.display_name} with {parser.name}: {exc}"
             ) from exc
 
+    def ingest_candidate(
+        self,
+        *,
+        course_code: str,
+        term: str,
+        candidate: ResourceCandidate,
+        force: bool = False,
+    ) -> ResourceIngestionItem:
+        """Ingest one explicitly selected resource outside the course folder scan.
+
+        Stage 6.1 uses this for ChatGPT-like file attachments in the recorder GUI.
+        The same Stage 5 parser, source snapshot, versioning, and provenance
+        contracts are reused instead of creating a second import path.
+        """
+
+        course_cfg = self._course_config(course_code, term)
+        course = self.repository.get_course(course_cfg.code, course_cfg.term)
+        if course is None:
+            course = self.repository.ensure_course(course_cfg)
+        return self._ingest_one(
+            course_cfg=course_cfg,
+            course_pk=course.course_pk,
+            candidate=candidate,
+            force=force,
+        )
+
     def ingest(
         self,
         *,

@@ -1,7 +1,7 @@
 # LectureVault
 
 LectureVault is a local-first bilingual AI lecture knowledge management system.
-The current implementation baseline is **Stage 5 / package version 0.7.0**.
+The current implementation baseline is **Stage 6 / package version 0.11.5**.
 
 Implemented:
 
@@ -11,7 +11,12 @@ Implemented:
 - Stage 3: deterministic audio validation, quality analysis, VAD and chunking;
 - Stage 3.5: existing audio import, immutable source preservation and canonical WAV;
 - Stage 4: multilingual GPT-Transcribe with retry/cache and raw transcript artifacts;
-- Stage 5: course-resource scanning, versioned preservation, parsing and provenance blocks.
+- Stage 5: course-resource scanning, versioned preservation, parsing and provenance blocks;
+- Stage 5.5: visual rendering, importance routing and optional multimodal analysis;
+- Stage 6: grounded course lexicon, validated acronym aliases, provenance-preserving routing, and lecture-specific keyword selection;
+- Stage 6.1: explicit per-lecture PRIMARY resource bindings, cumulative native file picker, and stricter lexicon/STT keyword quality gates;
+- Stage 6.2: LLM-assisted semantic relevance and safe canonicalization with deterministic provenance guards, local caching, and closed-evidence-world constraints;
+- Stage 6.3: GUI resource-binding acceptance hardening, persistence checks, and safe remove/clear behavior for new and historical lectures.
 
 ## Runtime baseline
 
@@ -71,7 +76,6 @@ reference URLs are registered but **not fetched from the web** in Stage 5.
 
 See `APPLY_STAGE5.md` and `STAGE5_AUDIT.md` for the exact acceptance procedure.
 
-
 ## Stage 5.5 — Visual Resource Grounding
 
 LectureVault can render PDF pages and PPTX slides into local PNG evidence, classify whether each page/slide is text-only or visually important, and optionally analyze selected visual evidence using a multimodal model.
@@ -83,3 +87,168 @@ lecturevault analyze-visuals --resource-pk <RESOURCE_PK> --min-importance VISUAL
 ```
 
 Multimodal analysis is intentionally opt-in. Original course files and rendered/analysis artifacts remain local; the selected rendered image is sent to the configured API only when `analyze-visuals` is explicitly run.
+
+## Stage 6 — Grounded Course Lexicon
+
+Build a grounded, versioned course technical lexicon from the latest Stage 5 text corpus and optional Stage 5.5 visual support:
+
+```bash
+lecturevault build-lexicon --course TSDA --term 2026F
+lecturevault list-lexicon --course TSDA --term 2026F --limit 50
+lecturevault lexicon-keywords \
+  --course TSDA \
+  --term 2026F \
+  --lecture-id TSDA-2026F-20260910-L01
+```
+
+The lexicon is provenance-preserving:
+
+- each term remains linked to resource/version/block evidence;
+- exact duplicate resources are deduplicated by SHA-256;
+- visual-analysis output may support an existing text-grounded term but cannot create a term by itself;
+- written acronym pairs can become validated aliases when grounded evidence supports them;
+- malformed, generic, suspicious, or weak acoustic-hint candidates are filtered by deterministic quality rules.
+
+The current extractor baseline is `stage611-v3`.
+
+`transcribe --auto-keywords` remains deterministic and does **not** automatically trigger the paid semantic API. LLM-assisted semantic routing is invoked explicitly through `lexicon-keywords`.
+
+See `APPLY_STAGE6.md`, `STAGE6_AUDIT.md`, `APPLY_STAGE611_V3.md`, and `STAGE611_V3_AUDIT.md`.
+
+## Stage 6.1 — Lecture Resource Binding
+
+The Recorder GUI supports cumulative native Windows file attachments. Repeated `Add Files...` operations preserve earlier selections, including files from different directories.
+
+Attachment behavior:
+
+- native Windows multi-file picker;
+- repeated Add operations accumulate selections;
+- normalized absolute-path deduplication;
+- filename display with full-path tooltip;
+- Cancel preserves existing selections;
+- Remove Selected removes only chosen items;
+- Clear All clears the current lecture selection.
+
+Selected resources become `PRIMARY` evidence for that lecture. Unselected registered course materials remain `COURSE_CONTEXT`.
+
+Existing and historical lectures can be edited from the GUI or CLI:
+
+```bash
+lecturevault bind-resources \
+  --lecture-id <LECTURE_ID> \
+  --file "/c/path/a.pptx" \
+  --file "/d/path/b.ipynb"
+
+lecturevault list-lecture-resources \
+  --lecture-id <LECTURE_ID>
+
+lecturevault unbind-resource \
+  --lecture-id <LECTURE_ID> \
+  --resource-pk <RESOURCE_PK>
+```
+
+Bindings pin the exact resource version. Existing registered resources are reused when possible; external files are imported/snapshotted and parsed before binding.
+
+Binding changes are metadata operations:
+
+- they do not overwrite preserved source files;
+- they do not delete resource/version/block records when a binding is removed;
+- they do not mutate raw transcripts;
+- they do not rerun STT;
+- they do not automatically invoke paid visual analysis.
+
+See `APPLY_STAGE61.md` and `STAGE61_AUDIT.md`.
+
+## Stage 6.2 — LLM-Assisted Semantic Routing
+
+LectureVault uses a hybrid architecture for lecture-specific lexicon routing:
+
+1. deterministic candidate extraction and quality filtering;
+2. deterministic resource/version/provenance tracking;
+3. transcript/query and PRIMARY-resource context signals;
+4. optional LLM semantic relevance and canonical phrase normalization;
+5. deterministic provenance guards around all semantic merges.
+
+Run the semantic router explicitly:
+
+```bash
+lecturevault lexicon-keywords \
+  --course TSDA \
+  --term 2026F \
+  --lecture-id TSDA-2026F-20260910-L01 \
+  --limit 40 \
+  --keyword-limit 40 \
+  --semantic-router llm \
+  --semantic-strict
+```
+
+Semantic relevance uses four labels:
+
+- `HIGH`: directly taught, explained, demonstrated, or actively used in the current lecture;
+- `MEDIUM`: directly useful to the current lecture and supported by current-lecture evidence;
+- `LOW`: peripheral, overview-only, assignment-only, weakly supported, or not sufficiently current;
+- `REJECT`: unrelated, future-topic, past-topic, or unsupported for the current lecture.
+
+Only `HIGH` and `MEDIUM` terms are emitted when semantic routing is active. The keyword limit is therefore a **maximum**, not a target that must be filled.
+
+The semantic prompt follows a closed-evidence-world policy. The model must not promote a term solely because general domain knowledge says that it is related to a selected concept. A course-context-only candidate without transcript/query or PRIMARY support cannot be promoted above the allowed evidence ceiling.
+
+Canonicalization is phrase normalization, not ontology mapping. The model may choose only supplied safe canonical options, and deterministic provenance guards prevent unrelated concept merges.
+
+Semantic results are cached locally under:
+
+```text
+data/lexicon/semantic_routing/
+```
+
+Repeated runs with the same semantic fingerprint reuse the cache unless explicitly forced.
+
+Relevant Stage 6.2 audit milestones are documented in:
+
+- `APPLY_STAGE62.md` / `STAGE62_AUDIT.md`
+- `APPLY_STAGE621.md` / `STAGE621_AUDIT.md`
+- `APPLY_STAGE622.md` / `STAGE622_AUDIT.md`
+- `APPLY_STAGE623.md` / `STAGE623_AUDIT.md`
+
+## Stage 6.3 — GUI Binding Acceptance Hardening
+
+Stage 6.3 hardens the resource-binding GUI and acceptance contract for both new and historical lectures.
+
+The accepted behavior includes:
+
+- cumulative multi-directory file selection;
+- normalized-path deduplication;
+- Cancel-preserves-selection behavior;
+- filename display and full-path tooltips;
+- Remove Selected and Clear All controls;
+- exact version-pinned PRIMARY bindings;
+- persistence after closing and reopening the application;
+- safe unbinding without deleting preserved resource data;
+- no raw transcript mutation;
+- no automatic STT rerun;
+- no automatic paid Vision call.
+
+See `APPLY_STAGE63.md` and `STAGE63_AUDIT.md`.
+
+## Stage 6 Final Architecture
+
+Stage 6 intentionally separates deterministic facts from semantic judgment.
+
+Deterministic responsibilities:
+
+- immutable source/resource preservation;
+- resource hashes and versions;
+- lecture-resource bindings;
+- evidence provenance;
+- candidate extraction;
+- lexicon quality gates;
+- alias validation;
+- semantic cache identity;
+- safety constraints around canonical merges.
+
+LLM responsibilities:
+
+- lecture-specific semantic relevance for ambiguous candidates;
+- safe canonical phrase choice within deterministic candidate families.
+
+This keeps LectureVault auditable while using the LLM only where semantic interpretation materially improves routing quality.

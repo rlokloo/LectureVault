@@ -61,3 +61,12 @@ visual_grounding:
   input_price_per_million_usd: 2.0
   output_price_per_million_usd: 12.0
   pricing_version: "2026-09-13"
+
+course_lexicon:
+  extractor_version: stage611-v3
+  max_ngram: 4
+  min_score: 4.0
+  min_occurrences: 2
+  max_terms: 500
+  include_visual_analysis: true
+  keyword_limit: 40

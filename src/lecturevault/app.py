@@ -18,11 +18,15 @@ from lecturevault.config import (
 from lecturevault.db.repository import LectureVaultRepository
 from lecturevault.db.schema import initialize_database
 from lecturevault.logging_config import configure_logging
+from lecturevault.lexicon.processor import CourseLexiconProcessor
+from lecturevault.lexicon.router import LexiconRouter
+from lecturevault.lexicon.semantic_router import OpenAISemanticLexiconRouter
 from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
 from lecturevault.recorder.markers import MarkerType
 from lecturevault.recorder.recording_service import RecordingService
 from lecturevault.resources.processor import ResourceIngestionProcessor
+from lecturevault.resources.binding import LectureResourceBindingService
 from lecturevault.stt.openai_transcribe import OpenAITranscribeBackend
 from lecturevault.stt.processor import TranscriptionProcessor
 from lecturevault.visual.processor import VisualGroundingProcessor
@@ -346,10 +350,32 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
         backend=backend,
         course_configs=course_configs,
     )
+    manual_keywords = list(args.keyword or ())
+    auto_keywords: tuple[str, ...] = ()
+    if getattr(args, "auto_keywords", False):
+        lecture = repo.get_lecture(args.lecture_id)
+        if lecture is None:
+            raise KeyError(f"Lecture not found: {args.lecture_id}")
+        course = repo.get_course_by_pk(lecture.course_pk)
+        if course is None:
+            raise KeyError(f"Course not found for lecture: {args.lecture_id}")
+        router = LexiconRouter(repository=repo, course_configs=course_configs)
+        selections = router.select(
+            course_code=course.course_code,
+            term=course.term,
+            lecture_id=args.lecture_id,
+            limit=max(getattr(args, "keyword_limit", 40), 0),
+        )
+        auto_keywords = router.keyword_strings(
+            selections,
+            limit=max(getattr(args, "keyword_limit", 40), 0),
+            include_aliases=True,
+        )
+    merged_keywords = tuple(dict.fromkeys([*manual_keywords, *auto_keywords]))
     result = processor.process(
         lecture_id=args.lecture_id,
         retry=args.retry,
-        keywords=tuple(args.keyword or ()),
+        keywords=merged_keywords,
     )
     print(f"lecture_id={result.lecture_id}")
     print(f"job_state={result.job.state}")
@@ -361,6 +387,8 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
     print(f"cached_chunk_count={result.cached_chunk_count}")
     print(f"language={result.language_summary.get('overall', 'unknown')}")
     print(f"estimated_cost_usd={result.estimated_cost_usd:.6f}")
+    if getattr(args, "auto_keywords", False):
+        print(f"auto_keyword_count={len(auto_keywords)}")
     print(f"raw_transcript_json={result.json_path}")
     print(f"raw_transcript_text={result.text_path}")
     return 0
@@ -589,6 +617,263 @@ def cmd_show_visual(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def cmd_build_lexicon(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    course_configs = load_courses_config(args.courses)
+    processor = CourseLexiconProcessor(
+        app_config=app_config,
+        repository=repo,
+        courses=course_configs,
+    )
+    result = processor.build(
+        course_code=args.course,
+        term=args.term,
+        force=args.force,
+    )
+    print(f"course={result.course_code}/{result.term}")
+    print(f"build_pk={result.build_pk}")
+    print(f"reused={str(result.reused).lower()}")
+    print(f"extractor_version={result.extractor_version}")
+    print(f"term_count={result.term_count}")
+    print(f"alias_count={result.alias_count}")
+    print(f"evidence_count={result.evidence_count}")
+    print(f"visual_analysis_count={result.visual_analysis_count}")
+    print(f"input_hash={result.input_hash}")
+    print(f"artifact_path={result.artifact_path}")
+    return 0
+
+
+def cmd_list_lexicon(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    course = repo.get_course(args.course, args.term)
+    if course is None:
+        raise KeyError(f"Course not found: {args.course}/{args.term}")
+    build = repo.get_latest_course_lexicon_build(course.course_pk)
+    if build is None:
+        print("course_lexicon=None")
+        return 0
+    terms = repo.list_course_lexicon_terms(
+        course_pk=course.course_pk,
+        build_pk=build.build_pk,
+        min_score=args.min_score,
+        limit=args.limit,
+    )
+    print(f"course={course.course_code}/{course.term}")
+    print(f"build_pk={build.build_pk}")
+    print(f"term_count={len(terms)}")
+    print("TERM_PK\tSCORE\tTYPE\tOCC\tRESOURCES\tVISUAL\tCANONICAL\tALIASES")
+    for term in terms:
+        aliases = [item.alias for item in repo.list_course_lexicon_aliases(term.term_pk)]
+        print(
+            f"{term.term_pk}\t{term.score:.3f}\t{term.term_type}\t{term.occurrence_count}\t"
+            f"{term.resource_count}\t{term.visual_support_count}\t{term.canonical_term}\t"
+            f"{', '.join(aliases)}"
+        )
+    return 0
+
+
+def cmd_show_lexicon_term(args: argparse.Namespace) -> int:
+    import json
+
+    _, _, repo = bootstrap(args.config, args.courses)
+    term = repo.get_course_lexicon_term(args.term_pk)
+    if term is None:
+        raise KeyError(f"Lexicon term not found: {args.term_pk}")
+    aliases = repo.list_course_lexicon_aliases(term.term_pk)
+    evidence = repo.list_course_lexicon_evidence(term.term_pk)
+    print(f"term_pk={term.term_pk}")
+    print(f"canonical={term.canonical_term}")
+    print(f"normalized={term.normalized_term}")
+    print(f"type={term.term_type}")
+    print(f"score={term.score:.6f}")
+    print(f"occurrence_count={term.occurrence_count}")
+    print(f"resource_count={term.resource_count}")
+    print(f"visual_support_count={term.visual_support_count}")
+    print(f"aliases={', '.join(item.alias for item in aliases)}")
+    print(f"evidence_count={len(evidence)}")
+    for item in evidence[: max(0, args.max_evidence)]:
+        locator = json.loads(item.locator_json or "{}")
+        print(
+            f"evidence={item.source_type}|resource={item.resource_name or ''}|"
+            f"locator={json.dumps(locator, ensure_ascii=False, sort_keys=True)}|"
+            f"weight={item.weight:.3f}|matched={item.matched_text}"
+        )
+    return 0
+
+
+def cmd_lexicon_keywords(args: argparse.Namespace) -> int:
+    import json
+    from dataclasses import asdict
+
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    course_configs = load_courses_config(args.courses)
+    semantic_mode = getattr(args, "semantic_router", "auto")
+    semantic_requested = (
+        semantic_mode == "llm"
+        or (semantic_mode == "auto" and app_config.semantic_routing.enabled_by_default)
+    )
+    semantic_backend = None
+    if semantic_requested:
+        if app_config.semantic_routing.provider.lower() != "openai":
+            raise ValueError(
+                "Stage 6.2 currently implements semantic_routing.provider=openai; "
+                f"got {app_config.semantic_routing.provider}"
+            )
+        semantic_backend = OpenAISemanticLexiconRouter(
+            config=app_config.semantic_routing,
+            cache_dir=app_config.paths.data_dir / "lexicon" / "semantic_routing",
+        )
+    router = LexiconRouter(
+        repository=repo, course_configs=course_configs, semantic_router=semantic_backend
+    )
+    selections = router.select(
+        course_code=args.course, term=args.term, lecture_id=args.lecture_id,
+        query=args.query, limit=args.limit, semantic=semantic_requested,
+        semantic_force=getattr(args, "semantic_force", False),
+        semantic_strict=getattr(args, "semantic_strict", False),
+    )
+    emissions = router.keyword_emissions(
+        selections, limit=args.keyword_limit, include_aliases=not args.no_aliases,
+    )
+    report = router.last_report
+    report.update(
+        keyword_limit=max(0, args.keyword_limit), selection_count=len(selections),
+        keyword_count=len(emissions), include_aliases=not args.no_aliases,
+        emitted_canonical_count=sum(e.kind == "canonical" for e in emissions),
+        emitted_alias_count=sum(e.kind == "alias" for e in emissions),
+        emissions=[asdict(e) for e in emissions],
+    )
+    by_term = {item.term_pk: [e.value for e in emissions if e.term_pk == item.term_pk] for item in selections}
+    for row in report["decisions"]:
+        row["emitted_keywords"] = by_term.get(row["term_pk"], [])
+        for alias in row["alias_decisions"]:
+            if not alias["eligible"]:
+                alias["emission_status"] = "REJECTED_ALIAS"
+            elif alias["alias"] in row["emitted_keywords"]:
+                alias["emission_status"] = "EMITTED"
+            elif row["status"] != "SELECTED":
+                alias["emission_status"] = "PARENT_NOT_SELECTED"
+            elif args.no_aliases:
+                alias["emission_status"] = "ALIASES_DISABLED"
+            else:
+                alias["emission_status"] = "BUDGET_OR_DUPLICATE"
+    print(f"course={args.course.upper()}/{args.term}")
+    if args.lecture_id:
+        print(f"lecture_id={args.lecture_id}")
+    for key in ("build_pk", "extractor_version", "routing_policy_version", "candidate_count",
+                "selection_count", "keyword_count", "emitted_canonical_count",
+                "emitted_alias_count", "ranking_policy", "keyword_policy"):
+        print(f"{key}={report[key]}")
+    print(f"quality_policy_version={report['quality_policy']['version']}")
+    print(f"primary_binding_count={len(report['primary_bindings'])}")
+    semantic_report = report.get("semantic_router", {})
+    print(f"semantic_router_requested={str(bool(semantic_report.get('requested'))).lower()}")
+    print(f"semantic_router_used={str(bool(semantic_report.get('used'))).lower()}")
+    if semantic_report.get("used"):
+        print(f"semantic_model={semantic_report.get('model')}")
+        print(f"semantic_policy_version={semantic_report.get('policy_version')}")
+        print(f"semantic_prompt_version={semantic_report.get('prompt_version')}")
+        print(f"semantic_emission_policy={report.get('semantic_emission_policy')}")
+        print(f"semantic_evidence_policy={report.get('semantic_evidence_policy')}")
+        print(f"semantic_cache_hit={str(bool(semantic_report.get('cache_hit'))).lower()}")
+        print(f"semantic_evaluated_candidate_count={semantic_report.get('evaluated_candidate_count')}")
+        if semantic_report.get("input_tokens") is not None:
+            print(f"semantic_input_tokens={semantic_report.get('input_tokens')}")
+        if semantic_report.get("output_tokens") is not None:
+            print(f"semantic_output_tokens={semantic_report.get('output_tokens')}")
+        if semantic_report.get("estimated_cost_usd") is not None:
+            print(f"semantic_estimated_cost_usd={float(semantic_report.get('estimated_cost_usd')):.6f}")
+        if semantic_report.get("cached_source_estimated_cost_usd") is not None:
+            print(
+                "semantic_cached_source_estimated_cost_usd="
+                f"{float(semantic_report.get('cached_source_estimated_cost_usd')):.6f}"
+            )
+        print(f"semantic_cache_path={semantic_report.get('cache_path')}")
+    for status, count in sorted(report["counts"].items()):
+        print(f"audit_count={status}|count={count}")
+    for warning in report["warnings"]:
+        print(f"warning={warning}")
+    for rank, item in enumerate(selections, start=1):
+        emitted = ";".join(by_term[item.term_pk])
+        semantic_label = item.semantic_relevance or "-"
+        print(
+            f"selection={rank}|priority={','.join(map(str, item.priority_tier))}|"
+            f"semantic={semantic_label}|score={item.selection_score:.3f}|canonical={item.canonical_term}|"
+            f"aliases={','.join(item.aliases)}|emitted={emitted}|reasons={','.join(item.reasons)}"
+        )
+    for emission in emissions:
+        print(f"keyword={emission.value}")
+    if getattr(args, "audit", False):
+        for row in report["decisions"]:
+            print(f"audit={row['status']}|canonical={row['canonical']}|"
+                  f"reasons={','.join(row['quality_reasons'])}")
+            for alias in row["alias_decisions"]:
+                print(f"alias_audit={row['canonical']}|alias={alias['alias']}|"
+                      f"eligible={str(alias['eligible']).lower()}|reason={alias['reason']}|"
+                      f"emission={alias['emission_status']}")
+    if getattr(args, "audit_json", None):
+        path = Path(args.audit_json).expanduser().resolve()
+        # An audit export must never overwrite a previous report or a user file.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(report, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        print(f"audit_json={path}")
+    return 0
+
+
+def _resource_binding_service(args: argparse.Namespace, app_config, repo) -> LectureResourceBindingService:
+    return LectureResourceBindingService(
+        app_config=app_config,
+        repository=repo,
+        courses=load_courses_config(args.courses),
+    )
+
+
+def cmd_bind_resources(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    service = _resource_binding_service(args, app_config, repo)
+    bindings = service.prepare_and_bind(
+        lecture_id=args.lecture_id,
+        paths=args.file,
+    )
+    print(f"lecture_id={args.lecture_id}")
+    print(f"bound_count={len(bindings)}")
+    for item in service.list_bound(args.lecture_id):
+        print(
+            f"binding={item.binding.binding_pk}|role={item.binding.role}|"
+            f"resource_pk={item.resource.resource_pk}|version_pk={item.version.version_pk}|"
+            f"file={item.resource.file_name or item.resource.file_path_or_url}"
+        )
+    return 0
+
+
+def cmd_list_lecture_resources(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    service = _resource_binding_service(args, app_config, repo)
+    items = service.list_bound(args.lecture_id)
+    print(f"lecture_id={args.lecture_id}")
+    print(f"primary_resource_count={len(items)}")
+    for item in items:
+        print(
+            f"resource={item.resource.resource_pk}|version={item.version.version_pk}|"
+            f"role={item.binding.role}|type={item.resource.resource_type}|"
+            f"file={item.resource.file_name or item.resource.file_path_or_url}|"
+            f"sha256={item.version.sha256}"
+        )
+    return 0
+
+
+def cmd_unbind_resource(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    service = _resource_binding_service(args, app_config, repo)
+    removed = service.unbind(lecture_id=args.lecture_id, resource_pk=args.resource_pk)
+    print(f"lecture_id={args.lecture_id}")
+    print(f"resource_pk={args.resource_pk}")
+    print(f"removed={str(removed).lower()}")
+    return 0
+
 def cmd_show_lecture(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -633,6 +918,15 @@ def cmd_show_lecture(args: argparse.Namespace) -> int:
     for marker in markers:
         note = f" note={marker.note}" if marker.note else ""
         print(f"marker={marker.marker_type}@{marker.timestamp_sec:.3f}s{note}")
+    bindings = repo.list_lecture_resource_bindings(lecture.lecture_pk)
+    print(f"primary_resource_count={len(bindings)}")
+    for binding in bindings:
+        resource = repo.get_resource(binding.resource_pk)
+        if resource is not None:
+            print(
+                f"primary_resource={resource.resource_pk}|version={binding.version_pk}|"
+                f"file={resource.file_name or resource.file_path_or_url}"
+            )
     return 0
 
 
@@ -666,7 +960,10 @@ def build_parser() -> argparse.ArgumentParser:
     probe_devices.add_argument("--sample-rate", type=int, default=48_000)
     probe_devices.set_defaults(func=cmd_probe_input_devices)
 
-    gui = sub.add_parser("gui", help="Launch the Stage 2 LectureVault Recorder GUI")
+    gui = sub.add_parser(
+        "gui",
+        help="Launch the LectureVault Recorder GUI with cumulative lecture-resource attachments",
+    )
     gui.set_defaults(func=cmd_gui)
 
     record = sub.add_parser("record", help="Record audio for an existing lecture")
@@ -740,6 +1037,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Resume a FAILED_STT job using already cached successful chunks",
     )
+    transcribe.add_argument(
+        "--auto-keywords",
+        action="store_true",
+        help="Add Stage 6 course-lexicon keywords to the STT request",
+    )
+    transcribe.add_argument(
+        "--keyword-limit",
+        type=int,
+        default=40,
+        help="Maximum number of auto-selected lexicon keyword strings",
+    )
     transcribe.set_defaults(func=cmd_transcribe)
 
     show_transcript = sub.add_parser(
@@ -806,6 +1114,84 @@ def build_parser() -> argparse.ArgumentParser:
     show_visual.add_argument("--visual-pk", required=True)
     show_visual.add_argument("--preview-chars", type=int, default=220)
     show_visual.set_defaults(func=cmd_show_visual)
+
+    build_lexicon = sub.add_parser(
+        "build-lexicon",
+        help="Build/reuse the Stage 6 grounded course technical lexicon",
+    )
+    build_lexicon.add_argument("--course", required=True)
+    build_lexicon.add_argument("--term", required=True)
+    build_lexicon.add_argument("--force", action="store_true")
+    build_lexicon.set_defaults(func=cmd_build_lexicon)
+
+    list_lexicon = sub.add_parser("list-lexicon", help="List ranked terms from the latest course lexicon")
+    list_lexicon.add_argument("--course", required=True)
+    list_lexicon.add_argument("--term", required=True)
+    list_lexicon.add_argument("--limit", type=int, default=50)
+    list_lexicon.add_argument("--min-score", type=float, default=0.0)
+    list_lexicon.set_defaults(func=cmd_list_lexicon)
+
+    show_lexicon_term = sub.add_parser("show-lexicon-term", help="Show aliases and provenance for one lexicon term")
+    show_lexicon_term.add_argument("--term-pk", required=True)
+    show_lexicon_term.add_argument("--max-evidence", type=int, default=12)
+    show_lexicon_term.set_defaults(func=cmd_show_lexicon_term)
+
+    lexicon_keywords = sub.add_parser(
+        "lexicon-keywords",
+        help="Rank/export Stage 6 terms for STT or downstream ambiguity context",
+    )
+    lexicon_keywords.add_argument("--course", required=True)
+    lexicon_keywords.add_argument("--term", required=True)
+    lexicon_keywords.add_argument("--lecture-id")
+    lexicon_keywords.add_argument("--query")
+    lexicon_keywords.add_argument("--limit", type=int, default=40, help="Term-selection candidate limit")
+    lexicon_keywords.add_argument("--keyword-limit", type=int, default=40, help="Final keyword string limit")
+    lexicon_keywords.add_argument("--no-aliases", action="store_true")
+    lexicon_keywords.add_argument("--audit", action="store_true", help="Print quality/rank/dedup/alias decisions")
+    lexicon_keywords.add_argument("--audit-json", help="Export source excerpts and decisions to a NEW JSON file (no overwrite)")
+    lexicon_keywords.add_argument(
+        "--semantic-router",
+        choices=["auto", "off", "llm"],
+        default="auto",
+        help="Stage 6.2 semantic routing: auto follows config, off is deterministic only, llm opts into one cached OpenAI call",
+    )
+    lexicon_keywords.add_argument(
+        "--semantic-force", action="store_true",
+        help="Ignore the local semantic-routing cache and call the configured model again",
+    )
+    lexicon_keywords.add_argument(
+        "--semantic-strict", action="store_true",
+        help="Fail instead of falling back to deterministic routing when the semantic API/cache result is invalid",
+    )
+    lexicon_keywords.set_defaults(func=cmd_lexicon_keywords)
+
+    bind_resources = sub.add_parser(
+        "bind-resources",
+        help="Import/resolve files and bind them as PRIMARY resources for an existing lecture",
+    )
+    bind_resources.add_argument("--lecture-id", required=True)
+    bind_resources.add_argument(
+        "--file",
+        action="append",
+        required=True,
+        help="Resource file to bind; repeat for files from multiple directories",
+    )
+    bind_resources.set_defaults(func=cmd_bind_resources)
+
+    list_bound = sub.add_parser(
+        "list-lecture-resources",
+        help="List explicitly bound PRIMARY resources for a lecture",
+    )
+    list_bound.add_argument("--lecture-id", required=True)
+    list_bound.set_defaults(func=cmd_list_lecture_resources)
+
+    unbind = sub.add_parser(
+        "unbind-resource",
+        help="Remove one PRIMARY resource binding without deleting the course resource",
+    )
+    unbind.add_argument("--lecture-id", required=True)
+    unbind.add_argument("--resource-pk", required=True)
+    unbind.set_defaults(func=cmd_unbind_resource)
 
     show = sub.add_parser("show-lecture", help="Show lecture recording/job/marker status")
     show.add_argument("--lecture-id", required=True)
