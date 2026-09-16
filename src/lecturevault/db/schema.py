@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 
 SCHEMA_SQL = """
@@ -293,6 +293,167 @@ CREATE TABLE IF NOT EXISTS ambiguities (
     resolved_at TEXT
 );
 
+
+-- Stage 7.1 immutable ambiguity/resolution foundation. The older `ambiguities`
+-- table remains in place for backward compatibility; new Stage 7 code uses the
+-- normalized transcript_ambiguities/* tables below.
+CREATE TABLE IF NOT EXISTS transcript_ambiguities (
+    ambiguity_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
+    segment_pk TEXT NOT NULL REFERENCES transcript_segments(segment_pk) ON DELETE RESTRICT,
+    raw_start_char INTEGER NOT NULL CHECK (raw_start_char >= 0),
+    raw_end_char INTEGER NOT NULL CHECK (raw_end_char > raw_start_char),
+    start_sec REAL CHECK (start_sec IS NULL OR start_sec >= 0),
+    end_sec REAL CHECK (end_sec IS NULL OR end_sec >= 0),
+    raw_text TEXT NOT NULL CHECK (length(raw_text) > 0),
+    ambiguity_type TEXT NOT NULL CHECK (ambiguity_type IN ('TECHNICAL_TERM', 'ACRONYM')),
+    detection_method TEXT NOT NULL,
+    detection_score REAL CHECK (detection_score IS NULL OR (detection_score >= 0 AND detection_score <= 1)),
+    status TEXT NOT NULL CHECK (status IN (
+        'DETECTED', 'CANDIDATES_READY', 'AUTO_RESOLVED', 'REVIEW_REQUIRED',
+        'UNRESOLVED', 'MANUALLY_ACCEPTED', 'MANUALLY_REJECTED'
+    )),
+    detector_version TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    CHECK (end_sec IS NULL OR start_sec IS NULL OR end_sec >= start_sec),
+    UNIQUE(segment_pk, raw_start_char, raw_end_char, detector_version)
+);
+
+CREATE TABLE IF NOT EXISTS ambiguity_candidates (
+    candidate_pk TEXT PRIMARY KEY,
+    ambiguity_pk TEXT NOT NULL REFERENCES transcript_ambiguities(ambiguity_pk) ON DELETE RESTRICT,
+    candidate_text TEXT NOT NULL CHECK (length(candidate_text) > 0),
+    term_pk TEXT REFERENCES course_lexicon_terms(term_pk) ON DELETE RESTRICT,
+    alias_pk TEXT REFERENCES course_lexicon_aliases(alias_pk) ON DELETE RESTRICT,
+    candidate_source TEXT NOT NULL CHECK (candidate_source IN (
+        'LECTURE_LEXICON', 'PRIMARY_RESOURCE', 'VALIDATED_ALIAS', 'LLM_UNVERIFIED'
+    )),
+    generator_version TEXT NOT NULL,
+    lexical_score REAL CHECK (lexical_score IS NULL OR (lexical_score >= 0 AND lexical_score <= 1)),
+    context_score REAL CHECK (context_score IS NULL OR (context_score >= 0 AND context_score <= 1)),
+    semantic_score REAL CHECK (semantic_score IS NULL OR (semantic_score >= 0 AND semantic_score <= 1)),
+    final_score REAL CHECK (final_score IS NULL OR (final_score >= 0 AND final_score <= 1)),
+    rank INTEGER NOT NULL CHECK (rank > 0),
+    eligible_for_auto_resolution INTEGER NOT NULL DEFAULT 0 CHECK (eligible_for_auto_resolution IN (0, 1)),
+    created_at TEXT NOT NULL,
+    CHECK (candidate_source != 'LLM_UNVERIFIED' OR eligible_for_auto_resolution = 0),
+    CHECK (candidate_source != 'VALIDATED_ALIAS' OR alias_pk IS NOT NULL),
+    UNIQUE(ambiguity_pk, candidate_text, candidate_source, generator_version)
+);
+
+CREATE TABLE IF NOT EXISTS ambiguity_evidence (
+    evidence_pk TEXT PRIMARY KEY,
+    candidate_pk TEXT NOT NULL REFERENCES ambiguity_candidates(candidate_pk) ON DELETE RESTRICT,
+    evidence_type TEXT NOT NULL CHECK (evidence_type IN (
+        'TRANSCRIPT_CONTEXT', 'PRIMARY_RESOURCE', 'COURSE_LEXICON',
+        'VALIDATED_ALIAS', 'UNCLEAR_MARKER', 'COURSE_CONTEXT'
+    )),
+    resource_pk TEXT REFERENCES resources(resource_pk) ON DELETE RESTRICT,
+    version_pk TEXT REFERENCES resource_versions(version_pk) ON DELETE RESTRICT,
+    block_pk TEXT REFERENCES resource_blocks(block_pk) ON DELETE RESTRICT,
+    transcript_segment_pk TEXT REFERENCES transcript_segments(segment_pk) ON DELETE RESTRICT,
+    marker_pk TEXT REFERENCES markers(marker_pk) ON DELETE RESTRICT,
+    excerpt TEXT NOT NULL,
+    strength REAL NOT NULL DEFAULT 1.0 CHECK (strength >= 0 AND strength <= 1),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ambiguity_resolutions (
+    resolution_pk TEXT PRIMARY KEY,
+    ambiguity_pk TEXT NOT NULL REFERENCES transcript_ambiguities(ambiguity_pk) ON DELETE RESTRICT,
+    selected_candidate_pk TEXT REFERENCES ambiguity_candidates(candidate_pk) ON DELETE RESTRICT,
+    resolved_text TEXT,
+    resolution_status TEXT NOT NULL CHECK (resolution_status IN (
+        'AUTO_RESOLVED', 'REVIEW_REQUIRED', 'UNRESOLVED',
+        'MANUALLY_ACCEPTED', 'MANUALLY_REJECTED'
+    )),
+    resolution_method TEXT NOT NULL CHECK (resolution_method IN ('DETERMINISTIC', 'LLM', 'HUMAN')),
+    resolver_version TEXT NOT NULL,
+    confidence REAL CHECK (confidence IS NULL OR (confidence >= 0 AND confidence <= 1)),
+    auto_resolution_eligible INTEGER NOT NULL DEFAULT 0 CHECK (auto_resolution_eligible IN (0, 1)),
+    reason TEXT,
+    created_at TEXT NOT NULL,
+    reviewed_at TEXT,
+    CHECK (
+        (resolution_status = 'AUTO_RESOLVED' AND selected_candidate_pk IS NOT NULL AND resolved_text IS NOT NULL)
+        OR (resolution_status = 'MANUALLY_ACCEPTED' AND resolved_text IS NOT NULL)
+        OR (resolution_status IN ('REVIEW_REQUIRED', 'UNRESOLVED', 'MANUALLY_REJECTED') AND resolved_text IS NULL)
+    )
+);
+
+CREATE TABLE IF NOT EXISTS golden_transcript_versions (
+    golden_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    version_number INTEGER NOT NULL CHECK (version_number > 0),
+    source_transcript_level TEXT NOT NULL DEFAULT 'RAW' CHECK (source_transcript_level = 'RAW'),
+    raw_snapshot_hash TEXT NOT NULL,
+    resolution_snapshot_hash TEXT NOT NULL,
+    artifact_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    producer_version TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(lecture_pk, version_number),
+    UNIQUE(lecture_pk, raw_snapshot_hash, resolution_snapshot_hash)
+);
+
+CREATE TABLE IF NOT EXISTS golden_transcript_resolution_links (
+    link_pk TEXT PRIMARY KEY,
+    golden_pk TEXT NOT NULL REFERENCES golden_transcript_versions(golden_pk) ON DELETE RESTRICT,
+    resolution_pk TEXT NOT NULL REFERENCES ambiguity_resolutions(resolution_pk) ON DELETE RESTRICT,
+    output_start_char INTEGER CHECK (output_start_char IS NULL OR output_start_char >= 0),
+    output_end_char INTEGER CHECK (output_end_char IS NULL OR output_end_char >= 0),
+    created_at TEXT NOT NULL,
+    CHECK (output_end_char IS NULL OR output_start_char IS NULL OR output_end_char >= output_start_char),
+    UNIQUE(golden_pk, resolution_pk)
+);
+
+
+
+CREATE TABLE IF NOT EXISTS benchmark_samples (
+    sample_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    segment_pk TEXT NOT NULL REFERENCES transcript_segments(segment_pk) ON DELETE RESTRICT,
+    sample_id TEXT NOT NULL,
+    sample_kind TEXT NOT NULL CHECK (sample_kind IN (
+        'RANDOM', 'TECHNICAL_DENSE', 'KNOWN_DIFFICULT', 'AMBIGUITY',
+        'CODE_IDENTIFIER', 'OTHER'
+    )),
+    raw_snapshot_hash TEXT NOT NULL,
+    notes TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(lecture_pk, sample_id)
+);
+
+CREATE TABLE IF NOT EXISTS gold_reference_versions (
+    gold_reference_pk TEXT PRIMARY KEY,
+    sample_pk TEXT NOT NULL REFERENCES benchmark_samples(sample_pk) ON DELETE RESTRICT,
+    version_number INTEGER NOT NULL CHECK (version_number > 0),
+    source_raw_snapshot_hash TEXT NOT NULL,
+    artifact_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    text_sha256 TEXT NOT NULL,
+    technical_terms_json TEXT NOT NULL DEFAULT '[]',
+    annotator TEXT,
+    notes TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(sample_pk, version_number),
+    UNIQUE(sample_pk, source_raw_snapshot_hash, text_sha256, technical_terms_json)
+);
+
+CREATE TABLE IF NOT EXISTS benchmark_evaluation_runs (
+    evaluation_run_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    canonical_pk TEXT NOT NULL REFERENCES golden_transcript_versions(golden_pk) ON DELETE RESTRICT,
+    detector_version TEXT NOT NULL,
+    metrics_version TEXT NOT NULL,
+    benchmark_set_hash TEXT NOT NULL,
+    sample_count INTEGER NOT NULL CHECK (sample_count > 0),
+    report_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(lecture_pk, canonical_pk, detector_version, metrics_version, benchmark_set_hash)
+);
+
 CREATE TABLE IF NOT EXISTS claims (
     claim_pk TEXT PRIMARY KEY,
     lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
@@ -397,6 +558,26 @@ CREATE INDEX IF NOT EXISTS idx_segments_lecture_level
     ON transcript_segments(lecture_pk, transcript_level);
 CREATE INDEX IF NOT EXISTS idx_ambiguities_lecture_status
     ON ambiguities(lecture_pk, status);
+CREATE INDEX IF NOT EXISTS idx_transcript_ambiguities_lecture_status
+    ON transcript_ambiguities(lecture_pk, status);
+CREATE INDEX IF NOT EXISTS idx_transcript_ambiguities_segment
+    ON transcript_ambiguities(segment_pk, raw_start_char);
+CREATE INDEX IF NOT EXISTS idx_ambiguity_candidates_parent_rank
+    ON ambiguity_candidates(ambiguity_pk, rank);
+CREATE INDEX IF NOT EXISTS idx_ambiguity_evidence_candidate
+    ON ambiguity_evidence(candidate_pk);
+CREATE INDEX IF NOT EXISTS idx_ambiguity_resolutions_parent_created
+    ON ambiguity_resolutions(ambiguity_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_golden_transcripts_lecture_version
+    ON golden_transcript_versions(lecture_pk, version_number);
+CREATE INDEX IF NOT EXISTS idx_golden_links_golden
+    ON golden_transcript_resolution_links(golden_pk);
+CREATE INDEX IF NOT EXISTS idx_benchmark_samples_lecture_kind
+    ON benchmark_samples(lecture_pk, sample_kind);
+CREATE INDEX IF NOT EXISTS idx_gold_reference_versions_sample_version
+    ON gold_reference_versions(sample_pk, version_number);
+CREATE INDEX IF NOT EXISTS idx_benchmark_evaluation_runs_lecture_created
+    ON benchmark_evaluation_runs(lecture_pk, created_at);
 CREATE INDEX IF NOT EXISTS idx_claims_lecture_verification
     ON claims(lecture_pk, verification_status);
 """

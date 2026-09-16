@@ -51,6 +51,16 @@ _DOMAIN_ACRONYMS = frozenset({
     "MAE", "MAPE", "SMAPE", "AIC", "AICC", "BIC", "HQIC", "ADF", "KPSS", "FFT",
     "DFT", "STL", "ETS",
 })
+
+
+def is_known_domain_acronym(value: str) -> bool:
+    """Return whether ``value`` is an already-known technical acronym surface.
+
+    Stage 7 uses this only as a *protection* rule: a valid-looking known acronym
+    such as MAE must not be rewritten to a nearby acronym merely because edit
+    distance is small.  It does not create aliases or grant lecture relevance.
+    """
+    return str(value).strip().upper() in _DOMAIN_ACRONYMS
 _SAFE_PLURALS = {
     plural: singular for singular, plural in (
         ("residual", "residuals"), ("parameter", "parameters"),

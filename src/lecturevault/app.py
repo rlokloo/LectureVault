@@ -29,6 +29,15 @@ from lecturevault.resources.processor import ResourceIngestionProcessor
 from lecturevault.resources.binding import LectureResourceBindingService
 from lecturevault.stt.openai_transcribe import OpenAITranscribeBackend
 from lecturevault.stt.processor import TranscriptionProcessor
+from lecturevault.transcript.ambiguity import TechnicalAmbiguityDetector
+from lecturevault.transcript.resolver import AmbiguityResolutionProcessor, OpenAIAmbiguityResolver
+from lecturevault.transcript.review import TranscriptReviewService
+from lecturevault.transcript.golden import GoldenTranscriptMaterializer
+from lecturevault.transcript.canonical import (
+    CanonicalTranscriptMaterializer,
+    classify_canonical_version,
+)
+from lecturevault.evaluation.benchmark import BenchmarkEvaluator, BenchmarkService
 from lecturevault.visual.processor import VisualGroundingProcessor
 from lecturevault.visual.analysis_processor import VisualAnalysisProcessor
 
@@ -874,6 +883,622 @@ def cmd_unbind_resource(args: argparse.Namespace) -> int:
     print(f"removed={str(removed).lower()}")
     return 0
 
+def cmd_detect_ambiguities(args: argparse.Namespace) -> int:
+    import json
+
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    detector = TechnicalAmbiguityDetector(
+        repository=repo,
+        course_configs=load_courses_config(args.courses),
+        config=app_config.ambiguity_detection,
+        semantic_config=app_config.semantic_routing,
+        semantic_cache_dir=app_config.paths.data_dir / "lexicon" / "semantic_routing",
+    )
+    report = detector.detect(lecture_id=args.lecture_id)
+    print(f"lecture_id={report.lecture_id}")
+    print(f"detector_version={report.detector_version}")
+    print(f"generator_version={report.generator_version}")
+    print(f"raw_segment_count={report.raw_segment_count}")
+    print(f"candidate_surface_count={report.candidate_surface_count}")
+    print(f"candidate_universe_hash={report.candidate_universe_hash}")
+    print(f"protected_surface_count={report.protected_surface_count}")
+    print(f"primary_attested_surface_count={report.primary_attested_surface_count}")
+    print(f"code_identifier_candidate_count={report.code_identifier_candidate_count}")
+    print(f"code_identifier_detection_count={report.code_identifier_detection_count}")
+    print(f"unclear_marker_count={report.unclear_marker_count}")
+    print(f"admission_policy={report.admission_policy}")
+    print(f"semantic_cache_used={str(report.semantic_cache_used).lower()}")
+    if report.semantic_cache_path is not None:
+        print(f"semantic_cache_path={report.semantic_cache_path}")
+    print(f"detected_ambiguity_count={report.detected_ambiguity_count}")
+    for idx, ambiguity in enumerate(report.ambiguities, start=1):
+        print(
+            f"ambiguity={idx}|pk={ambiguity.ambiguity_pk}|segment={ambiguity.segment_id}|"
+            f"span={ambiguity.raw_start_char}:{ambiguity.raw_end_char}|"
+            f"type={ambiguity.ambiguity_type}|family={ambiguity.ambiguity_family}|method={ambiguity.detection_method}|"
+            f"score={ambiguity.detection_score:.6f}|raw={ambiguity.raw_text}"
+        )
+        for candidate in ambiguity.candidates:
+            print(
+                f"candidate={idx}.{candidate.rank}|pk={candidate.candidate_pk}|"
+                f"source={candidate.candidate_source}|text={candidate.candidate_text}|"
+                f"lexical={candidate.lexical_score:.6f}|context={candidate.context_score:.6f}|"
+                f"final={candidate.final_score:.6f}|auto_eligible="
+                f"{str(candidate.eligible_for_auto_resolution).lower()}|"
+                f"evidence={','.join(candidate.evidence_types)}"
+            )
+    if getattr(args, "audit_json", None):
+        path = Path(args.audit_json).expanduser().resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(report.to_dict(), handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        print(f"audit_json={path}")
+    return 0
+
+
+def cmd_resolve_ambiguities(args: argparse.Namespace) -> int:
+    import json
+
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    backend = OpenAIAmbiguityResolver(
+        config=app_config.ambiguity_resolution,
+        cache_dir=app_config.paths.data_dir / "transcript" / "semantic_resolution",
+    )
+    processor = AmbiguityResolutionProcessor(
+        repository=repo,
+        detection_config=app_config.ambiguity_detection,
+        resolution_config=app_config.ambiguity_resolution,
+        resolver=backend,
+    )
+    report = processor.resolve(
+        lecture_id=args.lecture_id,
+        force=bool(getattr(args, "force", False)),
+    )
+    print(f"lecture_id={report.lecture_id}")
+    print(f"detector_version={report.detector_version}")
+    print(f"generator_version_prefix={report.generator_version_prefix}")
+    print(f"resolver_version={report.resolver_version}")
+    print(f"policy_version={report.policy_version}")
+    print(f"prompt_version={report.prompt_version}")
+    print(f"model={report.model}")
+    print(f"ambiguity_count={report.ambiguity_count}")
+    print(f"auto_resolved_count={report.auto_resolved_count}")
+    print(f"review_required_count={report.review_required_count}")
+    print(f"unresolved_count={report.unresolved_count}")
+    print(f"reused_resolution_count={report.reused_resolution_count}")
+    print(f"cache_hit={str(report.cache_hit).lower()}")
+    print(f"cache_key={report.cache_key}")
+    print(f"cache_path={report.cache_path}")
+    if report.request_id:
+        print(f"request_id={report.request_id}")
+    if report.input_tokens is not None:
+        print(f"input_tokens={report.input_tokens}")
+    if report.output_tokens is not None:
+        print(f"output_tokens={report.output_tokens}")
+    if report.estimated_cost_usd is not None:
+        print(f"estimated_cost_usd={report.estimated_cost_usd:.8f}")
+    if report.cached_source_estimated_cost_usd is not None:
+        print(f"cached_source_estimated_cost_usd={report.cached_source_estimated_cost_usd:.8f}")
+    for idx, decision in enumerate(report.decisions, start=1):
+        print(
+            f"resolution={idx}|pk={decision.resolution_pk}|ambiguity={decision.ambiguity_pk}|"
+            f"status={decision.resolution_status}|raw={decision.raw_text}|"
+            f"candidate={decision.selected_candidate_text or ''}|confidence={decision.confidence:.6f}|"
+            f"support={decision.current_lecture_support}|auto_gate={str(decision.auto_gate_passed).lower()}|"
+            f"reused={str(decision.resolution_reused).lower()}"
+        )
+        if decision.auto_gate_reasons:
+            print(f"resolution_gate_reasons={idx}|{','.join(decision.auto_gate_reasons)}")
+        if decision.unverified_suggestion:
+            print(
+                f"unverified_suggestion={idx}|pk={decision.unverified_candidate_pk or ''}|"
+                f"text={decision.unverified_suggestion}"
+            )
+    if getattr(args, "audit_json", None):
+        path = Path(args.audit_json).expanduser().resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(report.to_dict(), handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        print(f"audit_json={path}")
+    return 0
+
+
+
+def _transcript_review_service(app_config, repo) -> TranscriptReviewService:
+    return TranscriptReviewService(
+        repository=repo,
+        detector_version=app_config.ambiguity_detection.detector_version,
+    )
+
+
+def cmd_review_ambiguities(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    service = _transcript_review_service(app_config, repo)
+    items = service.list_queue(
+        lecture_id=args.lecture_id,
+        include_auto=bool(getattr(args, "include_auto", False)),
+        include_manual=bool(getattr(args, "include_manual", False)),
+    )
+    print(f"lecture_id={args.lecture_id}")
+    print(f"detector_version={service.detector_version}")
+    print(f"review_version={service.review_version}")
+    print(f"review_queue_count={len(items)}")
+    for idx, item in enumerate(items, start=1):
+        print(
+            f"review={idx}|ambiguity={item.ambiguity_pk}|segment={item.segment_id}|"
+            f"span={item.raw_start_char}:{item.raw_end_char}|raw={item.raw_text}|"
+            f"family={item.ambiguity_family}|type={item.ambiguity_type}|"
+            f"status={item.current_resolution_status or item.ambiguity_status}|"
+            f"resolution_pk={item.current_resolution_pk or ''}"
+        )
+        for candidate in item.candidates:
+            print(
+                f"review_candidate={idx}.{candidate.rank}|pk={candidate.candidate_pk}|"
+                f"source={candidate.candidate_source}|text={candidate.candidate_text}|"
+                f"auto_eligible={str(candidate.eligible_for_auto_resolution).lower()}"
+            )
+    return 0
+
+
+def cmd_accept_resolution(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    service = _transcript_review_service(app_config, repo)
+    result = service.accept(
+        ambiguity_pk=args.ambiguity_pk,
+        candidate_pk=getattr(args, "candidate_pk", None),
+        resolved_text=getattr(args, "resolved_text", None),
+        reason=getattr(args, "reason", None),
+    )
+    resolution = result.resolution
+    print(f"ambiguity_pk={resolution.ambiguity_pk}")
+    print(f"resolution_pk={resolution.resolution_pk}")
+    print(f"resolution_status={resolution.resolution_status}")
+    print(f"resolution_method={resolution.resolution_method}")
+    print(f"resolver_version={resolution.resolver_version}")
+    print(f"selected_candidate_pk={resolution.selected_candidate_pk or ''}")
+    print(f"resolved_text={resolution.resolved_text or ''}")
+    print(f"reused={str(result.reused).lower()}")
+    return 0
+
+
+def cmd_reject_resolution(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    service = _transcript_review_service(app_config, repo)
+    result = service.reject(
+        ambiguity_pk=args.ambiguity_pk,
+        reason=getattr(args, "reason", None),
+    )
+    resolution = result.resolution
+    print(f"ambiguity_pk={resolution.ambiguity_pk}")
+    print(f"resolution_pk={resolution.resolution_pk}")
+    print(f"resolution_status={resolution.resolution_status}")
+    print(f"resolution_method={resolution.resolution_method}")
+    print(f"resolver_version={resolution.resolver_version}")
+    print(f"reused={str(result.reused).lower()}")
+    return 0
+
+
+def cmd_show_resolved_transcript(args: argparse.Namespace) -> int:
+    import json
+
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    service = _transcript_review_service(app_config, repo)
+    view = service.resolved_view(lecture_id=args.lecture_id)
+    print(f"lecture_id={view.lecture_id}")
+    print(f"detector_version={view.detector_version}")
+    print(f"view_version={view.view_version}")
+    print(f"raw_snapshot_hash={view.raw_snapshot_hash}")
+    print(f"resolution_snapshot_hash={view.resolution_snapshot_hash}")
+    print(f"segment_count={view.segment_count}")
+    print(f"ambiguity_count={view.ambiguity_count}")
+    print(f"applied_resolution_count={view.applied_resolution_count}")
+    print(f"pending_ambiguity_count={view.pending_ambiguity_count}")
+    print(f"raw_preserving_ambiguity_count={view.raw_preserving_ambiguity_count}")
+    for segment in view.segments:
+        print(
+            f"segment={segment.segment_id}|start={segment.start_sec:.3f}|end={segment.end_sec:.3f}|"
+            f"applied={','.join(segment.applied_resolution_pks)}|"
+            f"pending={','.join(segment.pending_ambiguity_pks)}|text={segment.resolved_text}"
+        )
+    if getattr(args, "audit_json", None):
+        path = Path(args.audit_json).expanduser().resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(view.to_dict(), handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        print(f"audit_json={path}")
+    return 0
+
+def _golden_materializer(app_config, repo) -> GoldenTranscriptMaterializer:
+    # Legacy Stage 7.5 API kept for source compatibility and tests. New user-facing
+    # workflows should use _canonical_materializer / materialize-canonical-transcript.
+    review_service = _transcript_review_service(app_config, repo)
+    return GoldenTranscriptMaterializer(
+        repository=repo,
+        review_service=review_service,
+        output_root=app_config.paths.data_dir / "transcripts" / "golden",
+    )
+
+
+def _canonical_materializer(app_config, repo) -> CanonicalTranscriptMaterializer:
+    review_service = _transcript_review_service(app_config, repo)
+    return CanonicalTranscriptMaterializer(
+        repository=repo,
+        review_service=review_service,
+        output_root=app_config.paths.data_dir / "transcripts" / "canonical",
+        legacy_output_root=app_config.paths.data_dir / "transcripts" / "golden",
+    )
+
+
+def _print_canonical_result(result, *, legacy_command_alias: bool = False) -> None:
+    print(f"lecture_id={result.lecture_id}")
+    print(f"canonical_pk={result.canonical_pk}")
+    # Internal schema-v7 storage keeps the historical golden_* PK prefix/table.
+    print(f"legacy_storage_pk={result.canonical_pk}")
+    print(f"version_number={result.version_number}")
+    print(f"producer_version={result.producer_version}")
+    print(f"artifact_schema={result.artifact_schema}")
+    print(f"artifact_kind={result.artifact_kind}")
+    print(f"detector_version={result.detector_version}")
+    print(f"view_version={result.view_version}")
+    print(f"raw_snapshot_hash={result.raw_snapshot_hash}")
+    print(f"applied_resolution_snapshot_hash={result.applied_resolution_snapshot_hash}")
+    print(f"source_resolution_snapshot_hash={result.source_resolution_snapshot_hash}")
+    print(f"segment_count={result.segment_count}")
+    print(f"ambiguity_count={result.ambiguity_count}")
+    print(f"applied_resolution_count={result.applied_resolution_count}")
+    print(f"pending_ambiguity_count={result.pending_ambiguity_count}")
+    print(f"raw_preserving_ambiguity_count={result.raw_preserving_ambiguity_count}")
+    print(f"applied_resolution_pks={','.join(result.applied_resolution_pks)}")
+    print(f"artifact_path={result.artifact_path}")
+    print(f"text_path={result.text_path}")
+    print(f"sha256={result.sha256}")
+    print(f"text_sha256={result.text_sha256}")
+    print(f"reused={str(result.reused).lower()}")
+    print(f"legacy_source={str(result.legacy_source).lower()}")
+    print(f"canonical_equivalent={str(result.canonical_equivalent).lower()}")
+    print(f"gold_reference=false")
+    print(f"storage_backend={result.storage_backend}")
+    if legacy_command_alias:
+        print("legacy_command_alias=true")
+        print("replacement_command=materialize-canonical-transcript")
+        # Preserve the historical key for scripts that still parse the old command.
+        print(f"golden_pk={result.canonical_pk}")
+
+
+def _write_canonical_audit(result, audit_json: str | None) -> None:
+    if not audit_json:
+        return
+    import json
+
+    path = Path(audit_json).expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as handle:
+        json.dump(result.to_dict(), handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    print(f"audit_json={path}")
+
+
+def cmd_materialize_canonical_transcript(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    result = _canonical_materializer(app_config, repo).materialize(lecture_id=args.lecture_id)
+    _print_canonical_result(result)
+    _write_canonical_audit(result, getattr(args, "audit_json", None))
+    return 0
+
+
+def cmd_list_canonical_transcripts(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    lecture = repo.get_lecture(args.lecture_id)
+    if lecture is None:
+        raise KeyError(f"Lecture not found: {args.lecture_id}")
+    versions = repo.list_golden_transcript_versions(lecture.lecture_pk)
+    print(f"lecture_id={lecture.lecture_id}")
+    print(f"canonical_version_count={len(versions)}")
+    print("storage_backend=golden_transcript_versions")
+    for item in versions:
+        links = repo.list_golden_transcript_resolution_links(item.golden_pk)
+        artifact_kind, legacy_source = classify_canonical_version(item)
+        print(
+            f"canonical={item.version_number}|pk={item.golden_pk}|kind={artifact_kind}|"
+            f"legacy_source={str(legacy_source).lower()}|canonical_equivalent=true|"
+            f"producer={item.producer_version}|raw_snapshot_hash={item.raw_snapshot_hash}|"
+            f"resolution_snapshot_hash={item.resolution_snapshot_hash}|"
+            f"resolution_link_count={len(links)}|sha256={item.sha256}|artifact={item.artifact_path}"
+        )
+    return 0
+
+
+def cmd_materialize_golden_transcript(args: argparse.Namespace) -> int:
+    # Backward-compatible alias only. It intentionally delegates to the Canonical
+    # materializer so future snapshots are never created under new golden_* paths.
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    result = _canonical_materializer(app_config, repo).materialize(lecture_id=args.lecture_id)
+    _print_canonical_result(result, legacy_command_alias=True)
+    _write_canonical_audit(result, getattr(args, "audit_json", None))
+    return 0
+
+
+def cmd_list_golden_transcripts(args: argparse.Namespace) -> int:
+    # Keep the old command operational, but make the migration explicit.
+    print("legacy_command_alias=true")
+    print("replacement_command=list-canonical-transcripts")
+    _, _, repo = bootstrap(args.config, args.courses)
+    lecture = repo.get_lecture(args.lecture_id)
+    if lecture is None:
+        raise KeyError(f"Lecture not found: {args.lecture_id}")
+    versions = repo.list_golden_transcript_versions(lecture.lecture_pk)
+    print(f"lecture_id={lecture.lecture_id}")
+    print(f"golden_version_count={len(versions)}")
+    print(f"canonical_version_count={len(versions)}")
+    for item in versions:
+        links = repo.list_golden_transcript_resolution_links(item.golden_pk)
+        artifact_kind, legacy_source = classify_canonical_version(item)
+        print(
+            f"golden={item.version_number}|pk={item.golden_pk}|producer={item.producer_version}|"
+            f"kind={artifact_kind}|legacy_source={str(legacy_source).lower()}|"
+            f"canonical_equivalent=true|raw_snapshot_hash={item.raw_snapshot_hash}|"
+            f"resolution_snapshot_hash={item.resolution_snapshot_hash}|"
+            f"resolution_link_count={len(links)}|sha256={item.sha256}|artifact={item.artifact_path}"
+        )
+    return 0
+
+
+
+def _benchmark_service(app_config, repo) -> BenchmarkService:
+    return BenchmarkService(
+        repository=repo,
+        gold_root=app_config.paths.data_dir / "evaluation" / "gold_reference",
+    )
+
+
+def cmd_benchmark_add_sample(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    result = _benchmark_service(app_config, repo).add_sample(
+        lecture_id=args.lecture_id,
+        segment_id=args.segment_id,
+        sample_kind=args.sample_kind,
+        sample_id=getattr(args, "sample_id", None),
+        notes=getattr(args, "notes", None),
+    )
+    sample = result.sample
+    print(f"lecture_id={args.lecture_id}")
+    print(f"sample_pk={sample.sample_pk}")
+    print(f"sample_id={sample.sample_id}")
+    print(f"sample_kind={sample.sample_kind}")
+    print(f"segment_id={result.segment_id}")
+    print(f"start_sec={result.start_sec:.3f}")
+    print(f"end_sec={result.end_sec:.3f}")
+    print(f"raw_snapshot_hash={sample.raw_snapshot_hash}")
+    print(f"reused={str(result.reused).lower()}")
+    return 0
+
+
+def cmd_benchmark_list_samples(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    lecture = repo.get_lecture(args.lecture_id)
+    if lecture is None:
+        raise KeyError(f"Lecture not found: {args.lecture_id}")
+    samples = repo.list_benchmark_samples(lecture.lecture_pk)
+    raw_segments = {
+        item.segment_pk: item
+        for item in repo.list_transcript_segments(lecture_pk=lecture.lecture_pk, transcript_level="RAW")
+    }
+    print(f"lecture_id={lecture.lecture_id}")
+    print(f"benchmark_sample_count={len(samples)}")
+    for item in samples:
+        segment = raw_segments.get(item.segment_pk)
+        latest = repo.get_latest_gold_reference_version(item.sample_pk)
+        print(
+            f"sample={item.sample_id}|pk={item.sample_pk}|kind={item.sample_kind}|"
+            f"segment={segment.segment_id if segment else ''}|"
+            f"start={segment.start_sec if segment else ''}|end={segment.end_sec if segment else ''}|"
+            f"gold_reference_version={latest.version_number if latest else 0}|"
+            f"raw_snapshot_hash={item.raw_snapshot_hash}"
+        )
+    return 0
+
+
+def cmd_benchmark_export_reference_template(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    path = _benchmark_service(app_config, repo).export_reference_template(
+        sample_pk=args.sample_pk,
+        output_path=args.output,
+    )
+    print(f"sample_pk={args.sample_pk}")
+    print(f"template_path={path}")
+    print("template_is_gold_reference=false")
+    print("next_step=listen_to_selected_audio_and_edit_this_text_then_run_benchmark-set-gold-reference")
+    return 0
+
+
+def _technical_terms_from_args(args: argparse.Namespace) -> list[str]:
+    terms = list(getattr(args, "technical_term", None) or [])
+    terms_file = getattr(args, "technical_terms_file", None)
+    if terms_file:
+        path = Path(terms_file).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Technical-term file not found: {path}")
+        for line in path.read_text(encoding="utf-8").splitlines():
+            value = line.strip()
+            if value and not value.startswith("#"):
+                terms.append(value)
+    return terms
+
+
+def cmd_benchmark_set_gold_reference(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    result = _benchmark_service(app_config, repo).set_gold_reference(
+        sample_pk=args.sample_pk,
+        reference_file=args.reference_file,
+        technical_terms=_technical_terms_from_args(args),
+        annotator=getattr(args, "annotator", None),
+        notes=getattr(args, "notes", None),
+        human_verified=bool(getattr(args, "human_verified", False)),
+    )
+    print(f"lecture_id={result.lecture_id}")
+    print(f"sample_id={result.sample_id}")
+    print(f"sample_pk={result.sample_pk}")
+    print(f"gold_reference_pk={result.gold_reference_pk}")
+    print(f"version_number={result.version_number}")
+    print("human_verified_reference=true")
+    print(f"technical_term_count={len(result.technical_terms)}")
+    print(f"artifact_path={result.artifact_path}")
+    print(f"text_path={result.text_path}")
+    print(f"sha256={result.sha256}")
+    print(f"text_sha256={result.text_sha256}")
+    print(f"reused={str(result.reused).lower()}")
+    return 0
+
+
+def cmd_benchmark_list_gold_references(args: argparse.Namespace) -> int:
+    import json
+
+    _, _, repo = bootstrap(args.config, args.courses)
+    sample = repo.get_benchmark_sample(args.sample_pk)
+    if sample is None:
+        raise KeyError(f"Benchmark sample not found: {args.sample_pk}")
+    versions = repo.list_gold_reference_versions(sample.sample_pk)
+    print(f"sample_pk={sample.sample_pk}")
+    print(f"sample_id={sample.sample_id}")
+    print(f"gold_reference_version_count={len(versions)}")
+    for item in versions:
+        terms = json.loads(item.technical_terms_json)
+        print(
+            f"gold_reference={item.version_number}|pk={item.gold_reference_pk}|"
+            f"technical_term_count={len(terms)}|text_sha256={item.text_sha256}|"
+            f"artifact={item.artifact_path}"
+        )
+    return 0
+
+
+def _fmt_metric(value) -> str:
+    return "NA" if value is None else f"{float(value):.6f}"
+
+
+def cmd_benchmark_evaluate(args: argparse.Namespace) -> int:
+    import json
+
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    service = _benchmark_service(app_config, repo)
+    evaluator = BenchmarkEvaluator(
+        repository=repo,
+        benchmark_service=service,
+        canonical_materializer=_canonical_materializer(app_config, repo),
+        detector_version=app_config.ambiguity_detection.detector_version,
+        report_root=app_config.paths.data_dir / "evaluation" / "reports",
+    )
+    result = evaluator.evaluate(lecture_id=args.lecture_id)
+    summary = result.summary
+    print(f"lecture_id={result.lecture_id}")
+    print(f"evaluation_run_pk={result.evaluation_run_pk}")
+    print(f"canonical_pk={result.canonical_pk}")
+    print(f"canonical_version_number={result.canonical_version_number}")
+    print(f"detector_version={result.detector_version}")
+    print(f"metrics_version={result.metrics_version}")
+    print(f"benchmark_set_hash={result.benchmark_set_hash}")
+    print(f"evaluated_sample_count={result.sample_count}")
+    print(f"missing_gold_reference_count={result.missing_gold_reference_count}")
+    print(f"raw_wer={_fmt_metric(summary['raw']['wer'])}")
+    print(f"canonical_wer={_fmt_metric(summary['canonical']['wer'])}")
+    print(f"wer_improvement={_fmt_metric(summary['improvement']['wer_delta_raw_minus_canonical'])}")
+    print(f"raw_cer={_fmt_metric(summary['raw']['cer'])}")
+    print(f"canonical_cer={_fmt_metric(summary['canonical']['cer'])}")
+    print(f"raw_technical_term_recall={_fmt_metric(summary['raw']['technical_term_recall'])}")
+    print(f"canonical_technical_term_recall={_fmt_metric(summary['canonical']['technical_term_recall'])}")
+    print(f"detection_precision={_fmt_metric(summary['stage7']['detection_precision'])}")
+    print(f"detection_recall={_fmt_metric(summary['stage7']['detection_recall'])}")
+    print(f"candidate_top1_recall={_fmt_metric(summary['stage7']['candidate_top1_recall'])}")
+    print(f"candidate_top3_recall={_fmt_metric(summary['stage7']['candidate_top3_recall'])}")
+    print(f"auto_resolution_precision={_fmt_metric(summary['stage7']['auto_resolution_precision'])}")
+    print(f"unsupported_auto_resolution_rate={_fmt_metric(summary['stage7']['unsupported_auto_resolution_rate'])}")
+    print(f"correction_coverage={_fmt_metric(summary['stage7']['correction_coverage'])}")
+    print(f"erroneous_correction_rate={_fmt_metric(summary['stage7']['erroneous_correction_rate'])}")
+    print(f"report_path={result.report_path}")
+    print(f"sha256={result.sha256}")
+    print(f"reused={str(result.reused).lower()}")
+    if getattr(args, "audit_json", None):
+        path = Path(args.audit_json).expanduser().resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(result.to_dict(), handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        print(f"audit_json={path}")
+    return 0
+
+
+def cmd_benchmark_show_errors(args: argparse.Namespace) -> int:
+    import json
+
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    service = _benchmark_service(app_config, repo)
+    evaluator = BenchmarkEvaluator(
+        repository=repo,
+        benchmark_service=service,
+        canonical_materializer=_canonical_materializer(app_config, repo),
+        detector_version=app_config.ambiguity_detection.detector_version,
+        report_root=app_config.paths.data_dir / "evaluation" / "reports",
+    )
+    result = evaluator.analyze_errors(
+        lecture_id=args.lecture_id,
+        sample_id=args.sample_id,
+        context_words=args.context_words,
+    )
+    payload = result.to_dict()
+    print(f"lecture_id={result.lecture_id}")
+    print(f"sample_id={result.sample_id}")
+    print(f"sample_pk={result.sample_pk}")
+    print(f"sample_kind={result.sample_kind}")
+    print(f"segment_id={result.segment_id}")
+    print(f"gold_reference_pk={result.gold_reference_pk}")
+    print(f"gold_reference_version={result.gold_reference_version}")
+    print(f"canonical_pk={result.canonical_pk}")
+    print(f"canonical_version_number={result.canonical_version_number}")
+    print(f"analysis_version={result.analysis_version}")
+    print(f"alignment_version={result.alignment_version}")
+    print(f"taxonomy_version={result.taxonomy_version}")
+    print(f"raw_error_count={result.raw_error_count}")
+    print(f"canonical_error_count={result.canonical_error_count}")
+    print(f"fixed_error_count={result.fixed_error_count}")
+    print(f"remaining_error_count={result.remaining_error_count}")
+    print(f"introduced_error_count={result.introduced_error_count}")
+    print("raw_edit_counts=" + json.dumps(result.raw_edit_counts, ensure_ascii=False, sort_keys=True))
+    print("canonical_edit_counts=" + json.dumps(result.canonical_edit_counts, ensure_ascii=False, sort_keys=True))
+    print("raw_taxonomy_counts=" + json.dumps(result.raw_taxonomy_counts, ensure_ascii=False, sort_keys=True))
+    print("canonical_taxonomy_counts=" + json.dumps(result.canonical_taxonomy_counts, ensure_ascii=False, sort_keys=True))
+    for item in result.raw_errors:
+        print("raw_error=" + json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+    for item in result.canonical_errors:
+        print("canonical_error=" + json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+    if getattr(args, "audit_json", None):
+        path = Path(args.audit_json).expanduser().resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        print(f"audit_json={path}")
+    return 0
+
+
+def cmd_benchmark_list_runs(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    lecture = repo.get_lecture(args.lecture_id)
+    if lecture is None:
+        raise KeyError(f"Lecture not found: {args.lecture_id}")
+    runs = repo.list_benchmark_evaluation_runs(lecture.lecture_pk)
+    print(f"lecture_id={lecture.lecture_id}")
+    print(f"evaluation_run_count={len(runs)}")
+    for item in runs:
+        print(
+            f"evaluation_run={item.evaluation_run_pk}|canonical_pk={item.canonical_pk}|"
+            f"detector={item.detector_version}|metrics={item.metrics_version}|"
+            f"sample_count={item.sample_count}|benchmark_set_hash={item.benchmark_set_hash}|"
+            f"sha256={item.sha256}|report={item.report_path}"
+        )
+    return 0
+
 def cmd_show_lecture(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -1164,6 +1789,214 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fail instead of falling back to deterministic routing when the semantic API/cache result is invalid",
     )
     lexicon_keywords.set_defaults(func=cmd_lexicon_keywords)
+
+    detect_ambiguities = sub.add_parser(
+        "detect-ambiguities",
+        help="Detect Stage 7 technical-term and PRIMARY notebook code-identifier ambiguities",
+    )
+    detect_ambiguities.add_argument("--lecture-id", required=True)
+    detect_ambiguities.add_argument(
+        "--audit-json",
+        help="Export the deterministic detection report to a NEW JSON file (no overwrite)",
+    )
+    detect_ambiguities.set_defaults(func=cmd_detect_ambiguities)
+
+    resolve_ambiguities = sub.add_parser(
+        "resolve-ambiguities",
+        help="Run Stage 7.3 semantic resolution with a deterministic precision-first AUTO gate",
+    )
+    resolve_ambiguities.add_argument("--lecture-id", required=True)
+    resolve_ambiguities.add_argument(
+        "--force",
+        action="store_true",
+        help="Ignore the local Stage 7.3 semantic-resolution cache and call the configured model again",
+    )
+    resolve_ambiguities.add_argument(
+        "--audit-json",
+        help="Export the Stage 7.3 resolution report to a NEW JSON file (no overwrite)",
+    )
+    resolve_ambiguities.set_defaults(func=cmd_resolve_ambiguities)
+
+
+    review_ambiguities = sub.add_parser(
+        "review-ambiguities",
+        help="List the Stage 7.4 human-review queue for the current detector",
+    )
+    review_ambiguities.add_argument("--lecture-id", required=True)
+    review_ambiguities.add_argument(
+        "--include-auto",
+        action="store_true",
+        help="Also show AUTO_RESOLVED ambiguities for optional human override",
+    )
+    review_ambiguities.add_argument(
+        "--include-manual",
+        action="store_true",
+        help="Also show already manually accepted/rejected ambiguities",
+    )
+    review_ambiguities.set_defaults(func=cmd_review_ambiguities)
+
+    accept_resolution = sub.add_parser(
+        "accept-resolution",
+        help="Append a MANUALLY_ACCEPTED resolution without modifying RAW transcript",
+    )
+    accept_resolution.add_argument("--ambiguity-pk", required=True)
+    accept_resolution.add_argument("--candidate-pk")
+    accept_resolution.add_argument(
+        "--resolved-text",
+        help="Human-verified correction text when no candidate is selected",
+    )
+    accept_resolution.add_argument("--reason")
+    accept_resolution.set_defaults(func=cmd_accept_resolution)
+
+    reject_resolution = sub.add_parser(
+        "reject-resolution",
+        help="Append MANUALLY_REJECTED and keep RAW text for an ambiguity",
+    )
+    reject_resolution.add_argument("--ambiguity-pk", required=True)
+    reject_resolution.add_argument("--reason")
+    reject_resolution.set_defaults(func=cmd_reject_resolution)
+
+    show_resolved = sub.add_parser(
+        "show-resolved-transcript",
+        help="Render the Stage 7.4 resolved transcript view from RAW plus current accepted overlays",
+    )
+    show_resolved.add_argument("--lecture-id", required=True)
+    show_resolved.add_argument(
+        "--audit-json",
+        help="Export the resolved view and ambiguity metadata to a NEW JSON file",
+    )
+    show_resolved.set_defaults(func=cmd_show_resolved_transcript)
+
+    materialize_canonical = sub.add_parser(
+        "materialize-canonical-transcript",
+        help="Freeze the automatic immutable/versioned Canonical Transcript (not a human gold reference)",
+    )
+    materialize_canonical.add_argument("--lecture-id", required=True)
+    materialize_canonical.add_argument(
+        "--audit-json",
+        help="Export the Stage 7.5.1 canonical materialization result to a NEW JSON file",
+    )
+    materialize_canonical.set_defaults(func=cmd_materialize_canonical_transcript)
+
+    list_canonical = sub.add_parser(
+        "list-canonical-transcripts",
+        help="List Canonical Transcript versions, including legacy Stage 7.5 canonical-equivalent artifacts",
+    )
+    list_canonical.add_argument("--lecture-id", required=True)
+    list_canonical.set_defaults(func=cmd_list_canonical_transcripts)
+
+    materialize_golden = sub.add_parser(
+        "materialize-golden-transcript",
+        help="LEGACY alias: use materialize-canonical-transcript",
+    )
+    materialize_golden.add_argument("--lecture-id", required=True)
+    materialize_golden.add_argument(
+        "--audit-json",
+        help="Export the compatibility materialization result to a NEW JSON file",
+    )
+    materialize_golden.set_defaults(func=cmd_materialize_golden_transcript)
+
+    list_golden = sub.add_parser(
+        "list-golden-transcripts",
+        help="LEGACY alias: use list-canonical-transcripts",
+    )
+    list_golden.add_argument("--lecture-id", required=True)
+    list_golden.set_defaults(func=cmd_list_golden_transcripts)
+
+    benchmark_add = sub.add_parser(
+        "benchmark-add-sample",
+        help="Register one selected RAW segment as a Stage 7.6 evaluation sample",
+    )
+    benchmark_add.add_argument("--lecture-id", required=True)
+    benchmark_add.add_argument("--segment-id", required=True)
+    benchmark_add.add_argument(
+        "--sample-kind",
+        required=True,
+        choices=["RANDOM", "TECHNICAL_DENSE", "KNOWN_DIFFICULT", "AMBIGUITY", "CODE_IDENTIFIER", "OTHER"],
+    )
+    benchmark_add.add_argument("--sample-id")
+    benchmark_add.add_argument("--notes")
+    benchmark_add.set_defaults(func=cmd_benchmark_add_sample)
+
+    benchmark_list = sub.add_parser(
+        "benchmark-list-samples",
+        help="List selected Stage 7.6 benchmark samples and Gold Reference coverage",
+    )
+    benchmark_list.add_argument("--lecture-id", required=True)
+    benchmark_list.set_defaults(func=cmd_benchmark_list_samples)
+
+    benchmark_template = sub.add_parser(
+        "benchmark-export-reference-template",
+        help="Export only the selected RAW segment as an editable Gold Reference starting template",
+    )
+    benchmark_template.add_argument("--sample-pk", required=True)
+    benchmark_template.add_argument("--output", required=True)
+    benchmark_template.set_defaults(func=cmd_benchmark_export_reference_template)
+
+    benchmark_gold = sub.add_parser(
+        "benchmark-set-gold-reference",
+        help="Freeze a human-verified Gold Reference for one selected benchmark sample",
+    )
+    benchmark_gold.add_argument("--sample-pk", required=True)
+    benchmark_gold.add_argument("--reference-file", required=True)
+    benchmark_gold.add_argument(
+        "--technical-term", action="append",
+        help="Human-verified technical term in the reference; repeat as needed",
+    )
+    benchmark_gold.add_argument(
+        "--technical-terms-file",
+        help="Optional UTF-8 file with one human-verified technical term per line",
+    )
+    benchmark_gold.add_argument("--annotator")
+    benchmark_gold.add_argument("--notes")
+    benchmark_gold.add_argument(
+        "--human-verified", action="store_true",
+        help="Required confirmation that the selected audio sample was actually checked by a human",
+    )
+    benchmark_gold.set_defaults(func=cmd_benchmark_set_gold_reference)
+
+    benchmark_gold_list = sub.add_parser(
+        "benchmark-list-gold-references",
+        help="List immutable human Gold Reference versions for one benchmark sample",
+    )
+    benchmark_gold_list.add_argument("--sample-pk", required=True)
+    benchmark_gold_list.set_defaults(func=cmd_benchmark_list_gold_references)
+
+    benchmark_evaluate = sub.add_parser(
+        "benchmark-evaluate",
+        help="Evaluate RAW, current Canonical Transcript, and Stage 7 technical-term behavior against Gold Reference samples",
+    )
+    benchmark_evaluate.add_argument("--lecture-id", required=True)
+    benchmark_evaluate.add_argument(
+        "--audit-json",
+        help="Export the compact Stage 7.6 evaluation-run result to a NEW JSON file",
+    )
+    benchmark_evaluate.set_defaults(func=cmd_benchmark_evaluate)
+
+    benchmark_errors = sub.add_parser(
+        "benchmark-show-errors",
+        help="Align Gold Reference vs RAW/Canonical word errors and classify deterministic error types",
+    )
+    benchmark_errors.add_argument("--lecture-id", required=True)
+    benchmark_errors.add_argument("--sample-id", required=True)
+    benchmark_errors.add_argument(
+        "--context-words",
+        type=int,
+        default=4,
+        help="Number of surrounding normalized word positions to show on each side (0-20)",
+    )
+    benchmark_errors.add_argument(
+        "--audit-json",
+        help="Export the Stage 7.6.1 error-alignment result to a NEW JSON file",
+    )
+    benchmark_errors.set_defaults(func=cmd_benchmark_show_errors)
+
+    benchmark_runs = sub.add_parser(
+        "benchmark-list-runs",
+        help="List immutable Stage 7.6 evaluation reports for a lecture",
+    )
+    benchmark_runs.add_argument("--lecture-id", required=True)
+    benchmark_runs.set_defaults(func=cmd_benchmark_list_runs)
 
     bind_resources = sub.add_parser(
         "bind-resources",

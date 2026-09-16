@@ -416,6 +416,51 @@ class OpenAISemanticLexiconRouter:
         temp.write_text(json.dumps(body, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temp.replace(path)
 
+    def route_cached_only(
+        self,
+        *,
+        course: str,
+        lecture_id: str | None,
+        build_pk: str,
+        input_hash: str,
+        transcript: str,
+        query: str | None,
+        primary_bindings: Iterable[dict[str, str]],
+        candidates: Iterable[dict[str, Any]],
+        force: bool = False,
+    ) -> SemanticRoutingResult:
+        """Return only an exact content-addressed cache hit; never call a provider.
+
+        Stage 7 uses this to reuse an already-paid Stage 6.2.3 semantic judgment
+        while preserving the exact cache key over transcript, PRIMARY bindings,
+        candidate evidence, and routing configuration.
+        """
+        if force:
+            raise SemanticRoutingError("cache-only semantic routing does not support force")
+        request_payload = self._build_request_payload(
+            course=course,
+            lecture_id=lecture_id,
+            build_pk=build_pk,
+            input_hash=input_hash,
+            transcript=transcript,
+            query=query,
+            primary_bindings=primary_bindings,
+            candidates=candidates,
+        )
+        expected_term_pks = tuple(str(row["term_pk"]) for row in request_payload["candidates"])
+        if not expected_term_pks:
+            raise SemanticRoutingError("Semantic routing requires at least one candidate")
+        cache_key = self._cache_key(request_payload)
+        cache_path = self._cache_path(lecture_id, cache_key)
+        cached = self._read_cache(
+            path=cache_path,
+            cache_key=cache_key,
+            expected_term_pks=expected_term_pks,
+        )
+        if cached is None:
+            raise SemanticRoutingError("matching_stage623_semantic_cache_not_found")
+        return cached
+
     def route(
         self,
         *,

@@ -1,7 +1,7 @@
 # LectureVault
 
 LectureVault is a local-first bilingual AI lecture knowledge management system.
-The current implementation baseline is **Stage 6 / package version 0.11.5**.
+The current implementation baseline is **Stage 7 / package version 0.13.0**.
 
 Implemented:
 
@@ -17,6 +17,10 @@ Implemented:
 - Stage 6.1: explicit per-lecture PRIMARY resource bindings, cumulative native file picker, and stricter lexicon/STT keyword quality gates;
 - Stage 6.2: LLM-assisted semantic relevance and safe canonicalization with deterministic provenance guards, local caching, and closed-evidence-world constraints;
 - Stage 6.3: GUI resource-binding acceptance hardening, persistence checks, and safe remove/clear behavior for new and historical lectures.
+- Stage 7: precision-first transcript ambiguity detection and resolution over immutable RAW transcripts;
+- Stage 7.5: immutable, versioned Canonical Transcript generation from accepted resolution overlays;
+- Stage 7.6: selected-sample human Gold Reference evaluation with WER/CER and error analysis;
+- Stage 7.7: grounded PRIMARY-notebook CODE_IDENTIFIER detection and resolution support.
 
 ## Runtime baseline
 

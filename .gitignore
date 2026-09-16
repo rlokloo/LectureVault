@@ -33,3 +33,7 @@ courses/*/vault/*
 Thumbs.db
 .vscode/
 .idea/
+
+# Local evaluation working data
+/benchmark/
+/PATCH_MANIFEST.sha256

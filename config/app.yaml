@@ -70,3 +70,56 @@ course_lexicon:
   max_terms: 500
   include_visual_analysis: true
   keyword_limit: 40
+
+ambiguity_detection:
+  detector_version: stage77-detector-v4
+  generator_version: stage77-candidates-v4
+  candidate_pool_limit: 80
+  max_candidates_per_ambiguity: 3
+  max_span_tokens: 6
+  similarity_threshold: 0.76
+  single_token_similarity_threshold: 0.88
+  min_detection_score: 0.82
+  acronym_max_edit_distance: 1
+  context_window_segments: 1
+  unclear_window_sec: 12.0
+  primary_bonus: 0.06
+  lecture_lexicon_bonus: 0.04
+  validated_alias_bonus: 0.04
+  context_bonus: 0.04
+  unclear_bonus: 0.03
+  code_identifier_enabled: true
+  code_identifier_max_edit_distance: 2
+  code_identifier_min_context_score: 0.75
+  code_identifier_min_detection_score: 0.93
+  code_identifier_auto_candidate_margin: 0.12
+
+ambiguity_resolution:
+  resolver_version: stage77-resolver-v2
+  policy_version: stage77-code-aware-v2
+  prompt_version: stage77-semantic-resolution-v2
+  provider: openai
+  model: gpt-5.6-luna
+  api_key_env: OPENAI_API_KEY
+  timeout_sec: 120
+  max_retries: 2
+  reasoning_effort: low
+  context_window_segments: 1
+  evidence_per_candidate: 4
+  evidence_excerpt_chars: 360
+  cache_enabled: true
+  auto_confidence_threshold: 0.985
+  auto_detection_score_threshold: 0.95
+  auto_lexical_score_threshold: 0.84
+  auto_final_score_threshold: 0.95
+  auto_candidate_margin: 0.08
+  require_primary_for_auto: true
+  code_identifier_auto_confidence_threshold: 0.99
+  code_identifier_auto_detection_score_threshold: 0.93
+  code_identifier_auto_lexical_score_threshold: 0.45
+  code_identifier_auto_context_score_threshold: 0.75
+  code_identifier_auto_final_score_threshold: 0.93
+  code_identifier_auto_candidate_margin: 0.12
+  input_price_per_million_usd: 0.20
+  output_price_per_million_usd: 1.20
+  pricing_version: "2026-09-15"

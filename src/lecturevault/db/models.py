@@ -295,3 +295,135 @@ class CourseLexiconEvidence:
     matched_text: str
     weight: float
     created_at: str
+
+
+@dataclass(frozen=True)
+class TranscriptAmbiguity:
+    ambiguity_pk: str
+    lecture_pk: str
+    segment_pk: str
+    raw_start_char: int
+    raw_end_char: int
+    start_sec: float | None
+    end_sec: float | None
+    raw_text: str
+    ambiguity_type: str
+    detection_method: str
+    detection_score: float | None
+    status: str
+    detector_version: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class AmbiguityCandidate:
+    candidate_pk: str
+    ambiguity_pk: str
+    candidate_text: str
+    term_pk: str | None
+    alias_pk: str | None
+    candidate_source: str
+    generator_version: str
+    lexical_score: float | None
+    context_score: float | None
+    semantic_score: float | None
+    final_score: float | None
+    rank: int
+    eligible_for_auto_resolution: int
+    created_at: str
+
+
+@dataclass(frozen=True)
+class AmbiguityEvidence:
+    evidence_pk: str
+    candidate_pk: str
+    evidence_type: str
+    resource_pk: str | None
+    version_pk: str | None
+    block_pk: str | None
+    transcript_segment_pk: str | None
+    marker_pk: str | None
+    excerpt: str
+    strength: float
+    created_at: str
+
+
+@dataclass(frozen=True)
+class AmbiguityResolution:
+    resolution_pk: str
+    ambiguity_pk: str
+    selected_candidate_pk: str | None
+    resolved_text: str | None
+    resolution_status: str
+    resolution_method: str
+    resolver_version: str
+    confidence: float | None
+    auto_resolution_eligible: int
+    reason: str | None
+    created_at: str
+    reviewed_at: str | None
+
+
+@dataclass(frozen=True)
+class GoldenTranscriptVersion:
+    golden_pk: str
+    lecture_pk: str
+    version_number: int
+    source_transcript_level: str
+    raw_snapshot_hash: str
+    resolution_snapshot_hash: str
+    artifact_path: str
+    sha256: str
+    producer_version: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class GoldenTranscriptResolutionLink:
+    link_pk: str
+    golden_pk: str
+    resolution_pk: str
+    output_start_char: int | None
+    output_end_char: int | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class BenchmarkSample:
+    sample_pk: str
+    lecture_pk: str
+    segment_pk: str
+    sample_id: str
+    sample_kind: str
+    raw_snapshot_hash: str
+    notes: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class GoldReferenceVersion:
+    gold_reference_pk: str
+    sample_pk: str
+    version_number: int
+    source_raw_snapshot_hash: str
+    artifact_path: str
+    sha256: str
+    text_sha256: str
+    technical_terms_json: str
+    annotator: str | None
+    notes: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class BenchmarkEvaluationRun:
+    evaluation_run_pk: str
+    lecture_pk: str
+    canonical_pk: str
+    detector_version: str
+    metrics_version: str
+    benchmark_set_hash: str
+    sample_count: int
+    report_path: str
+    sha256: str
+    created_at: str

@@ -75,7 +75,7 @@ class VisualGroundingConfig:
 
 @dataclass(frozen=True)
 class CourseLexiconConfig:
-    extractor_version: str = "stage611-v1"
+    extractor_version: str = "stage611-v3"
     max_ngram: int = 4
     min_score: float = 4.0
     min_occurrences: int = 2
@@ -104,6 +104,65 @@ class SemanticRoutingConfig:
     pricing_version: str = "2026-09-14"
 
 
+
+
+@dataclass(frozen=True)
+class AmbiguityDetectionConfig:
+    detector_version: str = "stage77-detector-v4"
+    generator_version: str = "stage77-candidates-v4"
+    candidate_pool_limit: int = 80
+    max_candidates_per_ambiguity: int = 3
+    max_span_tokens: int = 6
+    similarity_threshold: float = 0.76
+    single_token_similarity_threshold: float = 0.88
+    min_detection_score: float = 0.82
+    acronym_max_edit_distance: int = 1
+    context_window_segments: int = 1
+    unclear_window_sec: float = 12.0
+    primary_bonus: float = 0.06
+    lecture_lexicon_bonus: float = 0.04
+    validated_alias_bonus: float = 0.04
+    context_bonus: float = 0.04
+    unclear_bonus: float = 0.03
+    code_identifier_enabled: bool = True
+    code_identifier_max_edit_distance: int = 2
+    code_identifier_min_context_score: float = 0.75
+    code_identifier_min_detection_score: float = 0.93
+    code_identifier_auto_candidate_margin: float = 0.12
+
+
+@dataclass(frozen=True)
+class AmbiguityResolutionConfig:
+    resolver_version: str = "stage77-resolver-v2"
+    policy_version: str = "stage77-code-aware-v2"
+    prompt_version: str = "stage77-semantic-resolution-v2"
+    provider: str = "openai"
+    model: str = "gpt-5.6-luna"
+    api_key_env: str = "OPENAI_API_KEY"
+    timeout_sec: float = 120.0
+    max_retries: int = 2
+    reasoning_effort: str = "low"
+    context_window_segments: int = 1
+    evidence_per_candidate: int = 4
+    evidence_excerpt_chars: int = 360
+    cache_enabled: bool = True
+    auto_confidence_threshold: float = 0.985
+    auto_detection_score_threshold: float = 0.95
+    auto_lexical_score_threshold: float = 0.84
+    auto_final_score_threshold: float = 0.95
+    auto_candidate_margin: float = 0.08
+    require_primary_for_auto: bool = True
+    input_price_per_million_usd: float = 0.20
+    output_price_per_million_usd: float = 1.20
+    pricing_version: str = "2026-09-15"
+    code_identifier_auto_confidence_threshold: float = 0.99
+    code_identifier_auto_detection_score_threshold: float = 0.93
+    code_identifier_auto_lexical_score_threshold: float = 0.45
+    code_identifier_auto_context_score_threshold: float = 0.75
+    code_identifier_auto_final_score_threshold: float = 0.93
+    code_identifier_auto_candidate_margin: float = 0.12
+
+
 @dataclass(frozen=True)
 class TranscriptionConfig:
     provider: str = "openai"
@@ -127,6 +186,8 @@ class AppConfig:
     visual_grounding: VisualGroundingConfig = field(default_factory=VisualGroundingConfig)
     course_lexicon: CourseLexiconConfig = field(default_factory=CourseLexiconConfig)
     semantic_routing: SemanticRoutingConfig = field(default_factory=SemanticRoutingConfig)
+    ambiguity_detection: AmbiguityDetectionConfig = field(default_factory=AmbiguityDetectionConfig)
+    ambiguity_resolution: AmbiguityResolutionConfig = field(default_factory=AmbiguityResolutionConfig)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
 
 
@@ -178,6 +239,8 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
     visual_raw = raw.get("visual_grounding", {})
     lexicon_raw = raw.get("course_lexicon", {})
     semantic_raw = raw.get("semantic_routing", {})
+    ambiguity_raw = raw.get("ambiguity_detection", {})
+    resolution_raw = raw.get("ambiguity_resolution", {})
     transcription_raw = raw.get("transcription", {})
 
     # app.yaml is expected under <project_root>/config/app.yaml.
@@ -244,7 +307,7 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             pricing_version=str(visual_raw.get("pricing_version", "2026-09-13")),
         ),
         course_lexicon=CourseLexiconConfig(
-            extractor_version=str(lexicon_raw.get("extractor_version", "stage611-v1")),
+            extractor_version=str(lexicon_raw.get("extractor_version", "stage611-v3")),
             max_ngram=int(lexicon_raw.get("max_ngram", 4)),
             min_score=float(lexicon_raw.get("min_score", 4.0)),
             min_occurrences=int(lexicon_raw.get("min_occurrences", 2)),
@@ -269,6 +332,59 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             input_price_per_million_usd=float(semantic_raw.get("input_price_per_million_usd", 0.20)),
             output_price_per_million_usd=float(semantic_raw.get("output_price_per_million_usd", 1.20)),
             pricing_version=str(semantic_raw.get("pricing_version", "2026-09-14")),
+        ),
+        ambiguity_detection=AmbiguityDetectionConfig(
+            detector_version=str(ambiguity_raw.get("detector_version", "stage77-detector-v4")),
+            generator_version=str(ambiguity_raw.get("generator_version", "stage77-candidates-v4")),
+            candidate_pool_limit=max(1, int(ambiguity_raw.get("candidate_pool_limit", 80))),
+            max_candidates_per_ambiguity=max(1, int(ambiguity_raw.get("max_candidates_per_ambiguity", 3))),
+            max_span_tokens=max(2, int(ambiguity_raw.get("max_span_tokens", 6))),
+            similarity_threshold=float(ambiguity_raw.get("similarity_threshold", 0.76)),
+            single_token_similarity_threshold=float(ambiguity_raw.get("single_token_similarity_threshold", 0.88)),
+            min_detection_score=float(ambiguity_raw.get("min_detection_score", 0.82)),
+            acronym_max_edit_distance=max(0, int(ambiguity_raw.get("acronym_max_edit_distance", 1))),
+            context_window_segments=max(0, int(ambiguity_raw.get("context_window_segments", 1))),
+            unclear_window_sec=max(0.0, float(ambiguity_raw.get("unclear_window_sec", 12.0))),
+            primary_bonus=float(ambiguity_raw.get("primary_bonus", 0.06)),
+            lecture_lexicon_bonus=float(ambiguity_raw.get("lecture_lexicon_bonus", 0.04)),
+            validated_alias_bonus=float(ambiguity_raw.get("validated_alias_bonus", 0.04)),
+            context_bonus=float(ambiguity_raw.get("context_bonus", 0.04)),
+            unclear_bonus=float(ambiguity_raw.get("unclear_bonus", 0.03)),
+            code_identifier_enabled=bool(ambiguity_raw.get("code_identifier_enabled", True)),
+            code_identifier_max_edit_distance=max(0, int(ambiguity_raw.get("code_identifier_max_edit_distance", 2))),
+            code_identifier_min_context_score=float(ambiguity_raw.get("code_identifier_min_context_score", 0.75)),
+            code_identifier_min_detection_score=float(ambiguity_raw.get("code_identifier_min_detection_score", 0.93)),
+            code_identifier_auto_candidate_margin=float(ambiguity_raw.get("code_identifier_auto_candidate_margin", 0.12)),
+        ),
+        ambiguity_resolution=AmbiguityResolutionConfig(
+            resolver_version=str(resolution_raw.get("resolver_version", "stage77-resolver-v2")),
+            policy_version=str(resolution_raw.get("policy_version", "stage77-code-aware-v2")),
+            prompt_version=str(resolution_raw.get("prompt_version", "stage77-semantic-resolution-v2")),
+            provider=str(resolution_raw.get("provider", "openai")),
+            model=str(resolution_raw.get("model", "gpt-5.6-luna")),
+            api_key_env=str(resolution_raw.get("api_key_env", "OPENAI_API_KEY")),
+            timeout_sec=float(resolution_raw.get("timeout_sec", 120.0)),
+            max_retries=int(resolution_raw.get("max_retries", 2)),
+            reasoning_effort=str(resolution_raw.get("reasoning_effort", "low")),
+            context_window_segments=max(0, int(resolution_raw.get("context_window_segments", 1))),
+            evidence_per_candidate=max(1, int(resolution_raw.get("evidence_per_candidate", 4))),
+            evidence_excerpt_chars=max(80, int(resolution_raw.get("evidence_excerpt_chars", 360))),
+            cache_enabled=bool(resolution_raw.get("cache_enabled", True)),
+            auto_confidence_threshold=float(resolution_raw.get("auto_confidence_threshold", 0.985)),
+            auto_detection_score_threshold=float(resolution_raw.get("auto_detection_score_threshold", 0.95)),
+            auto_lexical_score_threshold=float(resolution_raw.get("auto_lexical_score_threshold", 0.84)),
+            auto_final_score_threshold=float(resolution_raw.get("auto_final_score_threshold", 0.95)),
+            auto_candidate_margin=float(resolution_raw.get("auto_candidate_margin", 0.08)),
+            require_primary_for_auto=bool(resolution_raw.get("require_primary_for_auto", True)),
+            input_price_per_million_usd=float(resolution_raw.get("input_price_per_million_usd", 0.20)),
+            output_price_per_million_usd=float(resolution_raw.get("output_price_per_million_usd", 1.20)),
+            pricing_version=str(resolution_raw.get("pricing_version", "2026-09-15")),
+            code_identifier_auto_confidence_threshold=float(resolution_raw.get("code_identifier_auto_confidence_threshold", 0.99)),
+            code_identifier_auto_detection_score_threshold=float(resolution_raw.get("code_identifier_auto_detection_score_threshold", 0.93)),
+            code_identifier_auto_lexical_score_threshold=float(resolution_raw.get("code_identifier_auto_lexical_score_threshold", 0.45)),
+            code_identifier_auto_context_score_threshold=float(resolution_raw.get("code_identifier_auto_context_score_threshold", 0.75)),
+            code_identifier_auto_final_score_threshold=float(resolution_raw.get("code_identifier_auto_final_score_threshold", 0.93)),
+            code_identifier_auto_candidate_margin=float(resolution_raw.get("code_identifier_auto_candidate_margin", 0.12)),
         ),
         transcription=TranscriptionConfig(
             provider=str(transcription_raw.get("provider", "openai")),
