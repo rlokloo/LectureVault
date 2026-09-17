@@ -115,7 +115,7 @@ def _ambiguity(repo: LectureVaultRepository, lecture_pk: str, segment):
 
 def test_schema_v7_contains_normalized_stage7_tables(tmp_path):
     db_path, *_ = _repo(tmp_path)
-    assert SCHEMA_VERSION == 10
+    assert SCHEMA_VERSION == 11
     conn = sqlite3.connect(db_path)
     try:
         version = conn.execute(
@@ -129,7 +129,7 @@ def test_schema_v7_contains_normalized_stage7_tables(tmp_path):
         }
     finally:
         conn.close()
-    assert version == "10"
+    assert version == "11"
     assert {
         "transcript_ambiguities",
         "ambiguity_candidates",

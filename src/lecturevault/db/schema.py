@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 SCHEMA_SQL = """
@@ -643,6 +643,97 @@ CREATE TABLE IF NOT EXISTS concept_group_memberships (
     UNIQUE(concept_pk, claim_pk)
 );
 
+-- Stage 9.1 deterministic bilingual-note foundation. Stage 9 remains DRAFT-only;
+-- publication/verification is deferred to Stage 10.
+CREATE TABLE IF NOT EXISTS note_generation_runs (
+    note_run_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    canonical_pk TEXT NOT NULL REFERENCES golden_transcript_versions(golden_pk) ON DELETE RESTRICT,
+    claim_run_pk TEXT NOT NULL REFERENCES claim_extraction_runs(run_pk) ON DELETE RESTRICT,
+    grouping_run_pk TEXT NOT NULL REFERENCES concept_grouping_runs(grouping_run_pk) ON DELETE RESTRICT,
+    canonical_sha256 TEXT NOT NULL,
+    claim_snapshot_sha256 TEXT NOT NULL,
+    grouping_artifact_sha256 TEXT NOT NULL,
+    contract_version TEXT NOT NULL,
+    generator_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
+    reasoning_effort TEXT,
+    prompt_version TEXT,
+    prompt_sha256 TEXT,
+    output_schema_sha256 TEXT,
+    model_run_pk TEXT REFERENCES model_runs(model_run_pk) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK (status IN ('PREPARED', 'COMPLETED', 'FAILED')),
+    artifact_path TEXT,
+    artifact_sha256 TEXT,
+    preview_path TEXT,
+    preview_sha256 TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE(grouping_run_pk, contract_version, generator_version, input_hash)
+);
+
+CREATE TABLE IF NOT EXISTS note_concept_sections (
+    section_pk TEXT PRIMARY KEY,
+    note_run_pk TEXT NOT NULL REFERENCES note_generation_runs(note_run_pk) ON DELETE RESTRICT,
+    concept_pk TEXT NOT NULL REFERENCES concept_groups(concept_pk) ON DELETE RESTRICT,
+    concept_id TEXT NOT NULL,
+    concept_class TEXT NOT NULL CHECK (concept_class IN ('ACADEMIC', 'LAB_PROCEDURE', 'ADMINISTRATIVE', 'OTHER')),
+    display_name_en TEXT NOT NULL CHECK (length(trim(display_name_en)) > 0),
+    display_name_ko TEXT NOT NULL CHECK (length(trim(display_name_ko)) > 0),
+    section_order INTEGER NOT NULL CHECK (section_order > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE(note_run_pk, concept_pk),
+    UNIQUE(note_run_pk, section_order)
+);
+
+CREATE TABLE IF NOT EXISTS note_summary_units (
+    summary_unit_pk TEXT PRIMARY KEY,
+    note_run_pk TEXT NOT NULL REFERENCES note_generation_runs(note_run_pk) ON DELETE RESTRICT,
+    section_pk TEXT NOT NULL REFERENCES note_concept_sections(section_pk) ON DELETE RESTRICT,
+    pair_id TEXT NOT NULL,
+    language TEXT NOT NULL CHECK (language IN ('EN', 'KO')),
+    unit_type TEXT NOT NULL CHECK (unit_type IN ('BULLET', 'STEP')),
+    position INTEGER NOT NULL CHECK (position > 0),
+    text TEXT NOT NULL CHECK (length(trim(text)) > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE(section_pk, pair_id, language),
+    UNIQUE(section_pk, language, position)
+);
+
+CREATE TABLE IF NOT EXISTS note_summary_unit_claims (
+    link_pk TEXT PRIMARY KEY,
+    note_run_pk TEXT NOT NULL REFERENCES note_generation_runs(note_run_pk) ON DELETE RESTRICT,
+    summary_unit_pk TEXT NOT NULL REFERENCES note_summary_units(summary_unit_pk) ON DELETE RESTRICT,
+    claim_pk TEXT NOT NULL REFERENCES atomic_claims(claim_pk) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL,
+    UNIQUE(summary_unit_pk, claim_pk)
+);
+
+CREATE TABLE IF NOT EXISTS note_claim_coverage (
+    coverage_pk TEXT PRIMARY KEY,
+    note_run_pk TEXT NOT NULL REFERENCES note_generation_runs(note_run_pk) ON DELETE RESTRICT,
+    section_pk TEXT NOT NULL REFERENCES note_concept_sections(section_pk) ON DELETE RESTRICT,
+    claim_pk TEXT NOT NULL REFERENCES atomic_claims(claim_pk) ON DELETE RESTRICT,
+    coverage_status TEXT NOT NULL CHECK (coverage_status IN ('USED_IN_SUMMARY', 'SUPPORTING_ONLY', 'REDUNDANT')),
+    reason TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(note_run_pk, claim_pk)
+);
+
+CREATE TABLE IF NOT EXISTS note_ai_enrichments (
+    enrichment_pk TEXT PRIMARY KEY,
+    note_run_pk TEXT NOT NULL REFERENCES note_generation_runs(note_run_pk) ON DELETE RESTRICT,
+    section_pk TEXT NOT NULL REFERENCES note_concept_sections(section_pk) ON DELETE RESTRICT,
+    position INTEGER NOT NULL CHECK (position > 0),
+    language TEXT NOT NULL CHECK (language = 'KO'),
+    text TEXT NOT NULL CHECK (length(trim(text)) > 0),
+    basis_type TEXT NOT NULL CHECK (basis_type = 'AI_GENERAL_KNOWLEDGE'),
+    created_at TEXT NOT NULL,
+    UNIQUE(section_pk, position)
+);
+
 CREATE TABLE IF NOT EXISTS evaluations (
     evaluation_pk TEXT PRIMARY KEY,
     lecture_pk TEXT REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
@@ -746,6 +837,19 @@ CREATE INDEX IF NOT EXISTS idx_concept_groups_run_order
     ON concept_groups(grouping_run_pk, sort_order);
 CREATE INDEX IF NOT EXISTS idx_concept_memberships_run_claim
     ON concept_group_memberships(grouping_run_pk, claim_pk);
+
+CREATE INDEX IF NOT EXISTS idx_note_generation_runs_grouping_created
+    ON note_generation_runs(grouping_run_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_note_sections_run_order
+    ON note_concept_sections(note_run_pk, section_order);
+CREATE INDEX IF NOT EXISTS idx_note_summary_units_section_pair
+    ON note_summary_units(section_pk, pair_id, language);
+CREATE INDEX IF NOT EXISTS idx_note_summary_claims_unit
+    ON note_summary_unit_claims(summary_unit_pk, claim_pk);
+CREATE INDEX IF NOT EXISTS idx_note_claim_coverage_run
+    ON note_claim_coverage(note_run_pk, claim_pk);
+CREATE INDEX IF NOT EXISTS idx_note_ai_enrichments_section
+    ON note_ai_enrichments(section_pk, position);
 
 CREATE INDEX IF NOT EXISTS idx_claims_lecture_verification
     ON claims(lecture_pk, verification_status);

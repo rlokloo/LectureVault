@@ -10,7 +10,7 @@ from lecturevault.config import CourseConfig
 def test_schema_v4_visual_tables_and_repository(tmp_path: Path):
     db = tmp_path / "lv.sqlite3"
     initialize_database(db)
-    assert SCHEMA_VERSION == 10
+    assert SCHEMA_VERSION == 11
     repo = LectureVaultRepository(db)
     course = repo.ensure_course(CourseConfig(
         code="TSDA", slug="time_series_data_analysis", term="2026F",

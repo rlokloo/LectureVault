@@ -198,6 +198,24 @@ class ConceptGroupingConfig:
 
 
 @dataclass(frozen=True)
+class NoteSynthesisConfig:
+    provider: str = "openai"
+    model: str = "gpt-5.6-terra"
+    api_key_env: str = "OPENAI_API_KEY"
+    timeout_sec: float = 180.0
+    max_retries: int = 2
+    reasoning_effort: str = "medium"
+    prompt_version: str = "stage92-grounded-bilingual-note-v1"
+    cache_enabled: bool = True
+    repair_attempts: int = 1
+    max_summary_pairs_per_concept: int = 6
+    max_ai_enrichments_per_concept: int = 3
+    input_price_per_million_usd: float = 2.0
+    output_price_per_million_usd: float = 12.0
+    pricing_version: str = "2026-09-17"
+
+
+@dataclass(frozen=True)
 class TranscriptionConfig:
     provider: str = "openai"
     model: str = "gpt-transcribe"
@@ -224,6 +242,7 @@ class AppConfig:
     ambiguity_resolution: AmbiguityResolutionConfig = field(default_factory=AmbiguityResolutionConfig)
     claim_extraction: ClaimExtractionConfig = field(default_factory=ClaimExtractionConfig)
     concept_grouping: ConceptGroupingConfig = field(default_factory=ConceptGroupingConfig)
+    note_synthesis: NoteSynthesisConfig = field(default_factory=NoteSynthesisConfig)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
 
 
@@ -279,6 +298,7 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
     resolution_raw = raw.get("ambiguity_resolution", {})
     claim_raw = raw.get("claim_extraction", {})
     concept_grouping_raw = raw.get("concept_grouping", {})
+    note_synthesis_raw = raw.get("note_synthesis", {})
     transcription_raw = raw.get("transcription", {})
 
     # app.yaml is expected under <project_root>/config/app.yaml.
@@ -453,6 +473,22 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             input_price_per_million_usd=float(concept_grouping_raw.get("input_price_per_million_usd", 2.0)),
             output_price_per_million_usd=float(concept_grouping_raw.get("output_price_per_million_usd", 12.0)),
             pricing_version=str(concept_grouping_raw.get("pricing_version", "2026-09-17")),
+        ),
+        note_synthesis=NoteSynthesisConfig(
+            provider=str(note_synthesis_raw.get("provider", "openai")),
+            model=str(note_synthesis_raw.get("model", "gpt-5.6-terra")),
+            api_key_env=str(note_synthesis_raw.get("api_key_env", "OPENAI_API_KEY")),
+            timeout_sec=float(note_synthesis_raw.get("timeout_sec", 180.0)),
+            max_retries=int(note_synthesis_raw.get("max_retries", 2)),
+            reasoning_effort=str(note_synthesis_raw.get("reasoning_effort", "medium")),
+            prompt_version=str(note_synthesis_raw.get("prompt_version", "stage92-grounded-bilingual-note-v1")),
+            cache_enabled=bool(note_synthesis_raw.get("cache_enabled", True)),
+            repair_attempts=max(0, int(note_synthesis_raw.get("repair_attempts", 1))),
+            max_summary_pairs_per_concept=max(1, int(note_synthesis_raw.get("max_summary_pairs_per_concept", 6))),
+            max_ai_enrichments_per_concept=max(1, int(note_synthesis_raw.get("max_ai_enrichments_per_concept", 3))),
+            input_price_per_million_usd=float(note_synthesis_raw.get("input_price_per_million_usd", 2.0)),
+            output_price_per_million_usd=float(note_synthesis_raw.get("output_price_per_million_usd", 12.0)),
+            pricing_version=str(note_synthesis_raw.get("pricing_version", "2026-09-17")),
         ),
         transcription=TranscriptionConfig(
             provider=str(transcription_raw.get("provider", "openai")),

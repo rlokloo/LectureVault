@@ -1,7 +1,7 @@
 # LectureVault
 
 LectureVault is a local-first bilingual AI lecture knowledge management system.
-The current implementation baseline is **Stage 8.3.1 concept-class and granularity hardening / package version 0.14.5**.
+The current implementation baseline is **Stage 9.2 grounded multilingual bilingual-note synthesis / package version 0.15.1**.
 
 Implemented:
 
@@ -27,6 +27,8 @@ Implemented:
 - Stage 8.2.1: character-exact evidence-copy prompt hardening and invocation-vs-source reuse accounting.
 - Stage 8.3: versioned concept grouping over immutable atomic claims, with deterministic exact-key seeds, semantic cross-segment merging, concept-class separation, full-membership validation, and Stage 9-ready groups.
 - Stage 8.3.1: semantic concept-class hardening that separates claim role from concept class, permits mixed administrative mentions inside substantive concepts, and strengthens note-heading granularity against over-merge.
+- Stage 9.1: schema-v11 deterministic bilingual-note foundation with EN/KO paired summaries, complete claim coverage, multilingual source provenance, isolated Korean AI enrichment, and non-merged chunk-level audio evidence for draft previews.
+- Stage 9.2: concept-scoped grounded bilingual synthesis with English/Korean alignment over the same claims, Korean-source meaning preservation, academic-only Korean AI enrichment, deterministic coverage validation, per-concept cache/repair, and draft-only materialization.
 
 ## Runtime baseline
 
@@ -286,3 +288,22 @@ If `--canonical-pk` is omitted, the latest stored Canonical version for that lec
 
 See `APPLY_STAGE82.md`, `STAGE82_AUDIT.md`, and `STAGE8_CONTRACT.md`.
 
+
+## Stage 9.2 — Grounded Multilingual Bilingual Note Synthesis
+
+Stage 9.2 generates one bilingual draft section per pinned Stage 8 concept group. Each concept is synthesized independently and cached independently. Lecture-derived English/Korean units may use only the grounded atomic claims in that concept; AI general knowledge is isolated to Korean `Additional Explanation — AI` entries for academic concepts.
+
+Korean-source and mixed-source claims are first represented in the English synthesis, then the Korean output is generated against the original supporting claims as well as the aligned English meaning; the prompt explicitly forbids relying on simple back-translation. EN and KO units share the exact same supporting claim set. Every source claim receives exactly one coverage state.
+
+Run the draft generator explicitly with pinned Stage 8 inputs:
+
+```bash
+lecturevault generate-note \
+  --lecture-id TSDA-2026F-20260910-L01 \
+  --claim-run-pk <CLAIM_RUN_PK> \
+  --grouping-run-pk <GROUPING_RUN_PK>
+```
+
+Provider responses are cached per concept under `data/notes/cache/`. API failures occur before note rows are persisted. After all concept outputs pass deterministic validation, LectureVault writes the Stage 9.1 note tables and materializes `structured_note.json` plus `note_preview.md` under `data/notes/drafts/`. The draft remains `DRAFT_ONLY` until Stage 10 verification.
+
+See `APPLY_STAGE92.md`, `STAGE92_AUDIT.md`, and `STAGE9_CONTRACT.md`.

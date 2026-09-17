@@ -49,6 +49,22 @@ concept_grouping:
   output_price_per_million_usd: 12.0
   pricing_version: "2026-09-17"
 
+note_synthesis:
+  provider: openai
+  model: gpt-5.6-terra
+  api_key_env: OPENAI_API_KEY
+  timeout_sec: 180
+  max_retries: 2
+  reasoning_effort: medium
+  prompt_version: stage92-grounded-bilingual-note-v1
+  cache_enabled: true
+  repair_attempts: 1
+  max_summary_pairs_per_concept: 6
+  max_ai_enrichments_per_concept: 3
+  input_price_per_million_usd: 2.0
+  output_price_per_million_usd: 12.0
+  pricing_version: "2026-09-17"
+
 transcription:
   provider: openai
   model: gpt-transcribe

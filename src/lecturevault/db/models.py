@@ -545,3 +545,89 @@ class ConceptGroupMembership:
     member_order: int
     created_at: str
 
+@dataclass(frozen=True)
+class NoteGenerationRun:
+    note_run_pk: str
+    lecture_pk: str
+    canonical_pk: str
+    claim_run_pk: str
+    grouping_run_pk: str
+    canonical_sha256: str
+    claim_snapshot_sha256: str
+    grouping_artifact_sha256: str
+    contract_version: str
+    generator_version: str
+    input_hash: str
+    provider: str | None
+    model: str | None
+    reasoning_effort: str | None
+    prompt_version: str | None
+    prompt_sha256: str | None
+    output_schema_sha256: str | None
+    model_run_pk: str | None
+    status: str
+    artifact_path: str | None
+    artifact_sha256: str | None
+    preview_path: str | None
+    preview_sha256: str | None
+    created_at: str
+    completed_at: str | None
+
+
+@dataclass(frozen=True)
+class NoteConceptSection:
+    section_pk: str
+    note_run_pk: str
+    concept_pk: str
+    concept_id: str
+    concept_class: str
+    display_name_en: str
+    display_name_ko: str
+    section_order: int
+    created_at: str
+
+
+@dataclass(frozen=True)
+class NoteSummaryUnit:
+    summary_unit_pk: str
+    note_run_pk: str
+    section_pk: str
+    pair_id: str
+    language: str
+    unit_type: str
+    position: int
+    text: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class NoteSummaryUnitClaim:
+    link_pk: str
+    note_run_pk: str
+    summary_unit_pk: str
+    claim_pk: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class NoteClaimCoverage:
+    coverage_pk: str
+    note_run_pk: str
+    section_pk: str
+    claim_pk: str
+    coverage_status: str
+    reason: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class NoteAIEnrichment:
+    enrichment_pk: str
+    note_run_pk: str
+    section_pk: str
+    position: int
+    language: str
+    text: str
+    basis_type: str
+    created_at: str
+

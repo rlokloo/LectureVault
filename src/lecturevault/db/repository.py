@@ -54,6 +54,12 @@ from .models import (
     ConceptGroupingRun,
     ConceptGroup,
     ConceptGroupMembership,
+    NoteGenerationRun,
+    NoteConceptSection,
+    NoteSummaryUnit,
+    NoteSummaryUnitClaim,
+    NoteClaimCoverage,
+    NoteAIEnrichment,
 )
 
 
@@ -167,6 +173,30 @@ def _row_to_concept_group(row: sqlite3.Row) -> ConceptGroup:
 
 def _row_to_concept_group_membership(row: sqlite3.Row) -> ConceptGroupMembership:
     return ConceptGroupMembership(**dict(row))
+
+
+def _row_to_note_generation_run(row: sqlite3.Row) -> NoteGenerationRun:
+    return NoteGenerationRun(**dict(row))
+
+
+def _row_to_note_concept_section(row: sqlite3.Row) -> NoteConceptSection:
+    return NoteConceptSection(**dict(row))
+
+
+def _row_to_note_summary_unit(row: sqlite3.Row) -> NoteSummaryUnit:
+    return NoteSummaryUnit(**dict(row))
+
+
+def _row_to_note_summary_unit_claim(row: sqlite3.Row) -> NoteSummaryUnitClaim:
+    return NoteSummaryUnitClaim(**dict(row))
+
+
+def _row_to_note_claim_coverage(row: sqlite3.Row) -> NoteClaimCoverage:
+    return NoteClaimCoverage(**dict(row))
+
+
+def _row_to_note_ai_enrichment(row: sqlite3.Row) -> NoteAIEnrichment:
+    return NoteAIEnrichment(**dict(row))
 
 def _row_to_lexicon_build(row: sqlite3.Row) -> CourseLexiconBuild:
     return CourseLexiconBuild(**dict(row))
@@ -3742,3 +3772,630 @@ class LectureVaultRepository:
             return [_row_to_concept_group_membership(row) for row in rows]
         finally:
             conn.close()
+
+    def create_note_generation_run(
+        self,
+        *,
+        lecture_pk: str,
+        canonical_pk: str,
+        claim_run_pk: str,
+        grouping_run_pk: str,
+        canonical_sha256: str,
+        claim_snapshot_sha256: str,
+        grouping_artifact_sha256: str,
+        contract_version: str,
+        generator_version: str,
+        input_hash: str,
+        provider: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        prompt_version: str | None = None,
+        prompt_sha256: str | None = None,
+        output_schema_sha256: str | None = None,
+    ) -> tuple[NoteGenerationRun, bool]:
+        def sha(value: str, field: str) -> str:
+            normalized = value.strip().lower()
+            if len(normalized) != 64 or any(ch not in "0123456789abcdef" for ch in normalized):
+                raise ValueError(f"{field} must be SHA-256")
+            return normalized
+
+        canonical_hash = sha(canonical_sha256, "canonical_sha256")
+        claim_hash = sha(claim_snapshot_sha256, "claim_snapshot_sha256")
+        grouping_hash = sha(grouping_artifact_sha256, "grouping_artifact_sha256")
+        identity = sha(input_hash, "input_hash")
+        contract = contract_version.strip()
+        generator = generator_version.strip()
+        if not contract or not generator:
+            raise ValueError("Note contract_version and generator_version are required")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            source = conn.execute(
+                """
+                SELECT l.lecture_pk,
+                       g.golden_pk, g.sha256 AS canonical_sha256,
+                       cr.run_pk AS claim_run_pk, cr.status AS claim_status,
+                       cr.canonical_pk AS claim_canonical_pk,
+                       cr.canonical_sha256 AS claim_canonical_sha256,
+                       gr.grouping_run_pk, gr.status AS grouping_status,
+                       gr.lecture_pk AS grouping_lecture_pk,
+                       gr.claim_run_pk AS grouping_claim_run_pk,
+                       gr.claim_snapshot_sha256,
+                       gr.artifact_sha256 AS grouping_artifact_sha256
+                FROM lectures l
+                JOIN golden_transcript_versions g ON g.golden_pk = ?
+                JOIN claim_extraction_runs cr ON cr.run_pk = ?
+                JOIN concept_grouping_runs gr ON gr.grouping_run_pk = ?
+                WHERE l.lecture_pk = ?
+                """,
+                (canonical_pk, claim_run_pk, grouping_run_pk, lecture_pk),
+            ).fetchone()
+            if source is None:
+                raise KeyError("Lecture, Canonical, claim run, or grouping run was not found")
+            if source["claim_status"] != "COMPLETED" or source["grouping_status"] != "COMPLETED":
+                raise ValueError("Stage 9 requires completed claim extraction and concept grouping runs")
+            if source["claim_canonical_pk"] != canonical_pk:
+                raise ValueError("Claim extraction run is pinned to a different Canonical transcript")
+            if source["grouping_lecture_pk"] != lecture_pk or source["grouping_claim_run_pk"] != claim_run_pk:
+                raise ValueError("Concept grouping run is pinned to different lecture/claim inputs")
+            if source["canonical_sha256"].lower() != canonical_hash or source["claim_canonical_sha256"].lower() != canonical_hash:
+                raise ValueError("Canonical SHA-256 does not match pinned Stage 8 provenance")
+            if source["claim_snapshot_sha256"].lower() != claim_hash:
+                raise ValueError("Claim snapshot SHA-256 does not match grouping provenance")
+            if not source["grouping_artifact_sha256"] or source["grouping_artifact_sha256"].lower() != grouping_hash:
+                raise ValueError("Grouping artifact SHA-256 does not match completed grouping run")
+
+            existing = conn.execute(
+                """
+                SELECT * FROM note_generation_runs
+                WHERE grouping_run_pk = ? AND contract_version = ?
+                  AND generator_version = ? AND input_hash = ?
+                """,
+                (grouping_run_pk, contract, generator, identity),
+            ).fetchone()
+            if existing is not None:
+                row = _row_to_note_generation_run(existing)
+                if (
+                    row.canonical_pk != canonical_pk
+                    or row.claim_run_pk != claim_run_pk
+                    or row.canonical_sha256 != canonical_hash
+                    or row.claim_snapshot_sha256 != claim_hash
+                    or row.grouping_artifact_sha256 != grouping_hash
+                ):
+                    raise ValueError("Existing note-run identity has inconsistent pinned provenance")
+                return row, True
+
+            pk = new_pk("noterun")
+            conn.execute(
+                """
+                INSERT INTO note_generation_runs(
+                    note_run_pk, lecture_pk, canonical_pk, claim_run_pk, grouping_run_pk,
+                    canonical_sha256, claim_snapshot_sha256, grouping_artifact_sha256,
+                    contract_version, generator_version, input_hash,
+                    provider, model, reasoning_effort, prompt_version, prompt_sha256,
+                    output_schema_sha256, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?)
+                """,
+                (
+                    pk, lecture_pk, canonical_pk, claim_run_pk, grouping_run_pk,
+                    canonical_hash, claim_hash, grouping_hash,
+                    contract, generator, identity,
+                    provider, model, reasoning_effort, prompt_version,
+                    prompt_sha256.strip().lower() if prompt_sha256 else None,
+                    output_schema_sha256.strip().lower() if output_schema_sha256 else None,
+                    now,
+                ),
+            )
+            created = conn.execute(
+                "SELECT * FROM note_generation_runs WHERE note_run_pk = ?", (pk,)
+            ).fetchone()
+            assert created is not None
+            return _row_to_note_generation_run(created), False
+
+    def get_note_generation_run(self, note_run_pk: str) -> NoteGenerationRun | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM note_generation_runs WHERE note_run_pk = ?", (note_run_pk,)
+            ).fetchone()
+            return None if row is None else _row_to_note_generation_run(row)
+        finally:
+            conn.close()
+
+    def create_note_concept_section(
+        self,
+        *,
+        note_run_pk: str,
+        concept_pk: str,
+        display_name_ko: str,
+        section_order: int,
+    ) -> NoteConceptSection:
+        ko = " ".join(display_name_ko.split())
+        if not ko:
+            raise ValueError("Korean section display name is required")
+        if int(section_order) <= 0:
+            raise ValueError("section_order must be positive")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT nr.status, nr.grouping_run_pk,
+                       cg.concept_id, cg.concept_class, cg.display_name,
+                       cg.grouping_run_pk AS concept_grouping_run_pk
+                FROM note_generation_runs nr
+                JOIN concept_groups cg ON cg.concept_pk = ?
+                WHERE nr.note_run_pk = ?
+                """,
+                (concept_pk, note_run_pk),
+            ).fetchone()
+            if row is None:
+                raise KeyError("Note run or concept group was not found")
+            if row["status"] != "PREPARED":
+                raise ValueError("Note sections may be created only while run is PREPARED")
+            if row["concept_grouping_run_pk"] != row["grouping_run_pk"]:
+                raise ValueError("Concept belongs to a different grouping run")
+            pk = new_pk("notesection")
+            conn.execute(
+                """
+                INSERT INTO note_concept_sections(
+                    section_pk, note_run_pk, concept_pk, concept_id, concept_class,
+                    display_name_en, display_name_ko, section_order, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pk, note_run_pk, concept_pk, row["concept_id"], row["concept_class"],
+                    row["display_name"], ko, int(section_order), now,
+                ),
+            )
+            created = conn.execute(
+                "SELECT * FROM note_concept_sections WHERE section_pk = ?", (pk,)
+            ).fetchone()
+            assert created is not None
+            return _row_to_note_concept_section(created)
+
+    def add_note_summary_unit(
+        self,
+        *,
+        note_run_pk: str,
+        section_pk: str,
+        pair_id: str,
+        language: str,
+        unit_type: str,
+        position: int,
+        text: str,
+    ) -> NoteSummaryUnit:
+        pair = pair_id.strip()
+        lang = language.strip().upper()
+        kind = unit_type.strip().upper()
+        content = text.strip()
+        if not pair or not content:
+            raise ValueError("Summary pair_id and text are required")
+        if lang not in {"EN", "KO"}:
+            raise ValueError("Summary language must be EN or KO")
+        if kind not in {"BULLET", "STEP"}:
+            raise ValueError("Summary unit_type must be BULLET or STEP")
+        if int(position) <= 0:
+            raise ValueError("Summary position must be positive")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT nr.status, s.note_run_pk AS section_run_pk
+                FROM note_generation_runs nr
+                JOIN note_concept_sections s ON s.section_pk = ?
+                WHERE nr.note_run_pk = ?
+                """,
+                (section_pk, note_run_pk),
+            ).fetchone()
+            if row is None:
+                raise KeyError("Note run or section was not found")
+            if row["status"] != "PREPARED":
+                raise ValueError("Summary units may be created only while run is PREPARED")
+            if row["section_run_pk"] != note_run_pk:
+                raise ValueError("Section belongs to a different note run")
+            pk = new_pk("notesummary")
+            conn.execute(
+                """
+                INSERT INTO note_summary_units(
+                    summary_unit_pk, note_run_pk, section_pk, pair_id,
+                    language, unit_type, position, text, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (pk, note_run_pk, section_pk, pair, lang, kind, int(position), content, now),
+            )
+            created = conn.execute(
+                "SELECT * FROM note_summary_units WHERE summary_unit_pk = ?", (pk,)
+            ).fetchone()
+            assert created is not None
+            return _row_to_note_summary_unit(created)
+
+    def add_note_summary_unit_claim(
+        self,
+        *,
+        note_run_pk: str,
+        summary_unit_pk: str,
+        claim_pk: str,
+    ) -> NoteSummaryUnitClaim:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT nr.status, nr.grouping_run_pk, nr.claim_run_pk,
+                       u.note_run_pk AS unit_run_pk, s.concept_pk,
+                       ac.run_pk AS atomic_claim_run_pk,
+                       gm.membership_pk
+                FROM note_generation_runs nr
+                JOIN note_summary_units u ON u.summary_unit_pk = ?
+                JOIN note_concept_sections s ON s.section_pk = u.section_pk
+                JOIN atomic_claims ac ON ac.claim_pk = ?
+                LEFT JOIN concept_group_memberships gm
+                  ON gm.grouping_run_pk = nr.grouping_run_pk
+                 AND gm.concept_pk = s.concept_pk
+                 AND gm.claim_pk = ac.claim_pk
+                WHERE nr.note_run_pk = ?
+                """,
+                (summary_unit_pk, claim_pk, note_run_pk),
+            ).fetchone()
+            if row is None:
+                raise KeyError("Note run, summary unit, or atomic claim was not found")
+            if row["status"] != "PREPARED":
+                raise ValueError("Summary support may be added only while run is PREPARED")
+            if row["unit_run_pk"] != note_run_pk or row["atomic_claim_run_pk"] != row["claim_run_pk"]:
+                raise ValueError("Summary support belongs to a different note/claim run")
+            if row["membership_pk"] is None:
+                raise ValueError("Summary support claim must belong to the section concept group")
+            pk = new_pk("notesupport")
+            conn.execute(
+                """
+                INSERT INTO note_summary_unit_claims(
+                    link_pk, note_run_pk, summary_unit_pk, claim_pk, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (pk, note_run_pk, summary_unit_pk, claim_pk, now),
+            )
+            created = conn.execute(
+                "SELECT * FROM note_summary_unit_claims WHERE link_pk = ?", (pk,)
+            ).fetchone()
+            assert created is not None
+            return _row_to_note_summary_unit_claim(created)
+
+    def add_note_claim_coverage(
+        self,
+        *,
+        note_run_pk: str,
+        section_pk: str,
+        claim_pk: str,
+        coverage_status: str,
+        reason: str | None = None,
+    ) -> NoteClaimCoverage:
+        status = coverage_status.strip().upper()
+        if status not in {"USED_IN_SUMMARY", "SUPPORTING_ONLY", "REDUNDANT"}:
+            raise ValueError(f"Unsupported note coverage status: {coverage_status}")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT nr.status, nr.grouping_run_pk, nr.claim_run_pk,
+                       s.note_run_pk AS section_run_pk, s.concept_pk,
+                       ac.run_pk AS atomic_claim_run_pk,
+                       gm.membership_pk
+                FROM note_generation_runs nr
+                JOIN note_concept_sections s ON s.section_pk = ?
+                JOIN atomic_claims ac ON ac.claim_pk = ?
+                LEFT JOIN concept_group_memberships gm
+                  ON gm.grouping_run_pk = nr.grouping_run_pk
+                 AND gm.concept_pk = s.concept_pk
+                 AND gm.claim_pk = ac.claim_pk
+                WHERE nr.note_run_pk = ?
+                """,
+                (section_pk, claim_pk, note_run_pk),
+            ).fetchone()
+            if row is None:
+                raise KeyError("Note run, section, or atomic claim was not found")
+            if row["status"] != "PREPARED":
+                raise ValueError("Claim coverage may be added only while run is PREPARED")
+            if row["section_run_pk"] != note_run_pk or row["atomic_claim_run_pk"] != row["claim_run_pk"]:
+                raise ValueError("Coverage belongs to a different note/claim run")
+            if row["membership_pk"] is None:
+                raise ValueError("Coverage claim must belong to the section concept group")
+            pk = new_pk("notecoverage")
+            conn.execute(
+                """
+                INSERT INTO note_claim_coverage(
+                    coverage_pk, note_run_pk, section_pk, claim_pk,
+                    coverage_status, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (pk, note_run_pk, section_pk, claim_pk, status, reason, now),
+            )
+            created = conn.execute(
+                "SELECT * FROM note_claim_coverage WHERE coverage_pk = ?", (pk,)
+            ).fetchone()
+            assert created is not None
+            return _row_to_note_claim_coverage(created)
+
+    def add_note_ai_enrichment(
+        self,
+        *,
+        note_run_pk: str,
+        section_pk: str,
+        position: int,
+        text: str,
+        basis_type: str = "AI_GENERAL_KNOWLEDGE",
+    ) -> NoteAIEnrichment:
+        content = text.strip()
+        basis = basis_type.strip().upper()
+        if not content:
+            raise ValueError("AI enrichment text is required")
+        if basis != "AI_GENERAL_KNOWLEDGE":
+            raise ValueError("Stage 9.1 supports only AI_GENERAL_KNOWLEDGE enrichment basis")
+        if int(position) <= 0:
+            raise ValueError("AI enrichment position must be positive")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT nr.status, s.note_run_pk AS section_run_pk, s.concept_class
+                FROM note_generation_runs nr
+                JOIN note_concept_sections s ON s.section_pk = ?
+                WHERE nr.note_run_pk = ?
+                """,
+                (section_pk, note_run_pk),
+            ).fetchone()
+            if row is None:
+                raise KeyError("Note run or section was not found")
+            if row["status"] != "PREPARED":
+                raise ValueError("AI enrichment may be added only while run is PREPARED")
+            if row["section_run_pk"] != note_run_pk:
+                raise ValueError("Section belongs to a different note run")
+            if row["concept_class"] not in {"ACADEMIC", "LAB_PROCEDURE"}:
+                raise ValueError("AI enrichment is not allowed for ADMINISTRATIVE/OTHER sections")
+            pk = new_pk("noteenrich")
+            conn.execute(
+                """
+                INSERT INTO note_ai_enrichments(
+                    enrichment_pk, note_run_pk, section_pk, position,
+                    language, text, basis_type, created_at
+                ) VALUES (?, ?, ?, ?, 'KO', ?, ?, ?)
+                """,
+                (pk, note_run_pk, section_pk, int(position), content, basis, now),
+            )
+            created = conn.execute(
+                "SELECT * FROM note_ai_enrichments WHERE enrichment_pk = ?", (pk,)
+            ).fetchone()
+            assert created is not None
+            return _row_to_note_ai_enrichment(created)
+
+    def _validate_note_generation_run_conn(self, conn: sqlite3.Connection, note_run_pk: str) -> dict[str, int]:
+        run = conn.execute(
+            "SELECT * FROM note_generation_runs WHERE note_run_pk = ?", (note_run_pk,)
+        ).fetchone()
+        if run is None:
+            raise KeyError(f"Note generation run not found: {note_run_pk}")
+        source_groups = conn.execute(
+            "SELECT COUNT(*) AS n FROM concept_groups WHERE grouping_run_pk = ?",
+            (run["grouping_run_pk"],),
+        ).fetchone()["n"]
+        sections = conn.execute(
+            "SELECT COUNT(*) AS n FROM note_concept_sections WHERE note_run_pk = ?",
+            (note_run_pk,),
+        ).fetchone()["n"]
+        missing_sections = conn.execute(
+            """
+            SELECT COUNT(*) AS n
+            FROM concept_groups cg
+            LEFT JOIN note_concept_sections s
+              ON s.concept_pk = cg.concept_pk AND s.note_run_pk = ?
+            WHERE cg.grouping_run_pk = ? AND s.section_pk IS NULL
+            """,
+            (note_run_pk, run["grouping_run_pk"]),
+        ).fetchone()["n"]
+        if source_groups <= 0 or sections != source_groups or missing_sections:
+            raise ValueError(
+                f"Note draft must create exactly one section per concept group: groups={source_groups}, sections={sections}, missing={missing_sections}"
+            )
+
+        source_claims = conn.execute(
+            "SELECT COUNT(*) AS n FROM atomic_claims WHERE run_pk = ?", (run["claim_run_pk"],)
+        ).fetchone()["n"]
+        coverage_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM note_claim_coverage WHERE note_run_pk = ?", (note_run_pk,)
+        ).fetchone()["n"]
+        if source_claims <= 0 or coverage_count != source_claims:
+            raise ValueError(
+                f"Note draft must cover every source claim exactly once: claims={source_claims}, coverage={coverage_count}"
+            )
+
+        section_rows = conn.execute(
+            "SELECT section_pk, concept_class FROM note_concept_sections WHERE note_run_pk = ?",
+            (note_run_pk,),
+        ).fetchall()
+        pair_count = 0
+        for section in section_rows:
+            units = conn.execute(
+                """
+                SELECT summary_unit_pk, pair_id, language, unit_type
+                FROM note_summary_units
+                WHERE section_pk = ?
+                ORDER BY pair_id, language
+                """,
+                (section["section_pk"],),
+            ).fetchall()
+            if not units:
+                raise ValueError("Every note section must contain at least one bilingual summary pair")
+            pairs: dict[str, list[sqlite3.Row]] = {}
+            for unit in units:
+                pairs.setdefault(unit["pair_id"], []).append(unit)
+            pair_count += len(pairs)
+            for pair_id, members in pairs.items():
+                if {m["language"] for m in members} != {"EN", "KO"} or len(members) != 2:
+                    raise ValueError(f"Summary pair {pair_id} must contain exactly one EN and one KO unit")
+                if len({m["unit_type"] for m in members}) != 1:
+                    raise ValueError(f"Summary pair {pair_id} must use the same unit_type in EN and KO")
+                support_sets = []
+                for unit in members:
+                    rows = conn.execute(
+                        "SELECT claim_pk FROM note_summary_unit_claims WHERE summary_unit_pk = ? ORDER BY claim_pk",
+                        (unit["summary_unit_pk"],),
+                    ).fetchall()
+                    claims = tuple(r["claim_pk"] for r in rows)
+                    if not claims:
+                        raise ValueError(f"Every EN/KO summary unit requires at least one supporting atomic claim: {pair_id}")
+                    support_sets.append(claims)
+                if support_sets[0] != support_sets[1]:
+                    raise ValueError(f"EN/KO summary pair {pair_id} must reference the same supporting claims")
+
+            enrichment_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM note_ai_enrichments WHERE section_pk = ?",
+                (section["section_pk"],),
+            ).fetchone()["n"]
+            if section["concept_class"] == "ACADEMIC" and enrichment_count <= 0:
+                raise ValueError("Every ACADEMIC section requires at least one Korean AI enrichment")
+            if section["concept_class"] in {"ADMINISTRATIVE", "OTHER"} and enrichment_count:
+                raise ValueError("ADMINISTRATIVE/OTHER sections cannot contain AI enrichment")
+
+        mapped_claims = {
+            row["claim_pk"]
+            for row in conn.execute(
+                "SELECT DISTINCT claim_pk FROM note_summary_unit_claims WHERE note_run_pk = ?",
+                (note_run_pk,),
+            ).fetchall()
+        }
+        used_claims = {
+            row["claim_pk"]
+            for row in conn.execute(
+                """
+                SELECT claim_pk FROM note_claim_coverage
+                WHERE note_run_pk = ? AND coverage_status = 'USED_IN_SUMMARY'
+                """,
+                (note_run_pk,),
+            ).fetchall()
+        }
+        if mapped_claims != used_claims:
+            raise ValueError("USED_IN_SUMMARY coverage must exactly match claims referenced by summary units")
+
+        return {
+            "section_count": sections,
+            "claim_count": source_claims,
+            "coverage_count": coverage_count,
+            "summary_pair_count": pair_count,
+        }
+
+    def validate_note_generation_run(self, note_run_pk: str) -> dict[str, int]:
+        conn = open_connection(self.db_path)
+        try:
+            return self._validate_note_generation_run_conn(conn, note_run_pk)
+        finally:
+            conn.close()
+
+    def finalize_note_generation_run(
+        self,
+        *,
+        note_run_pk: str,
+        artifact_path: str | Path,
+        artifact_sha256: str,
+        preview_path: str | Path,
+        preview_sha256: str,
+        model_run_pk: str | None = None,
+    ) -> NoteGenerationRun:
+        artifact = str(Path(artifact_path).resolve())
+        preview = str(Path(preview_path).resolve())
+        artifact_sha = artifact_sha256.strip().lower()
+        preview_sha = preview_sha256.strip().lower()
+        for value, field in ((artifact_sha, "artifact_sha256"), (preview_sha, "preview_sha256")):
+            if len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
+                raise ValueError(f"{field} must be SHA-256")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute(
+                "SELECT * FROM note_generation_runs WHERE note_run_pk = ?", (note_run_pk,)
+            ).fetchone()
+            if run is None:
+                raise KeyError(f"Note generation run not found: {note_run_pk}")
+            if run["status"] == "COMPLETED":
+                return _row_to_note_generation_run(run)
+            if run["status"] != "PREPARED":
+                raise ValueError(f"Cannot finalize note run from {run['status']}")
+            self._validate_note_generation_run_conn(conn, note_run_pk)
+            if model_run_pk is not None:
+                model = conn.execute(
+                    "SELECT lecture_pk FROM model_runs WHERE model_run_pk = ?", (model_run_pk,)
+                ).fetchone()
+                if model is None:
+                    raise KeyError(f"Model run not found: {model_run_pk}")
+                if model["lecture_pk"] not in {None, run["lecture_pk"]}:
+                    raise ValueError("Model run belongs to a different lecture")
+            conn.execute(
+                """
+                UPDATE note_generation_runs
+                SET model_run_pk = ?, status = 'COMPLETED', artifact_path = ?,
+                    artifact_sha256 = ?, preview_path = ?, preview_sha256 = ?, completed_at = ?
+                WHERE note_run_pk = ?
+                """,
+                (model_run_pk, artifact, artifact_sha, preview, preview_sha, now, note_run_pk),
+            )
+            updated = conn.execute(
+                "SELECT * FROM note_generation_runs WHERE note_run_pk = ?", (note_run_pk,)
+            ).fetchone()
+            assert updated is not None
+            return _row_to_note_generation_run(updated)
+
+    def list_note_concept_sections(self, note_run_pk: str) -> list[NoteConceptSection]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM note_concept_sections WHERE note_run_pk = ? ORDER BY section_order, section_pk",
+                (note_run_pk,),
+            ).fetchall()
+            return [_row_to_note_concept_section(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_note_summary_units(self, note_run_pk: str) -> list[NoteSummaryUnit]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT u.* FROM note_summary_units u
+                JOIN note_concept_sections s ON s.section_pk = u.section_pk
+                WHERE u.note_run_pk = ?
+                ORDER BY s.section_order, u.position, u.language, u.summary_unit_pk
+                """,
+                (note_run_pk,),
+            ).fetchall()
+            return [_row_to_note_summary_unit(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_note_summary_unit_claims(self, note_run_pk: str) -> list[NoteSummaryUnitClaim]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM note_summary_unit_claims WHERE note_run_pk = ? ORDER BY summary_unit_pk, claim_pk",
+                (note_run_pk,),
+            ).fetchall()
+            return [_row_to_note_summary_unit_claim(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_note_claim_coverage(self, note_run_pk: str) -> list[NoteClaimCoverage]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM note_claim_coverage WHERE note_run_pk = ? ORDER BY section_pk, claim_pk",
+                (note_run_pk,),
+            ).fetchall()
+            return [_row_to_note_claim_coverage(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_note_ai_enrichments(self, note_run_pk: str) -> list[NoteAIEnrichment]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM note_ai_enrichments WHERE note_run_pk = ? ORDER BY section_pk, position",
+                (note_run_pk,),
+            ).fetchall()
+            return [_row_to_note_ai_enrichment(row) for row in rows]
+        finally:
+            conn.close()
+

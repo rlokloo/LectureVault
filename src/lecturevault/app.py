@@ -29,6 +29,10 @@ from lecturevault.knowledge.grouping import (
     ConceptGroupingProcessor,
     OpenAIConceptGrouper,
 )
+from lecturevault.notes.synthesis import (
+    BilingualNoteSynthesisProcessor,
+    OpenAINoteSynthesizer,
+)
 from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
 from lecturevault.recorder.markers import MarkerType
@@ -1306,6 +1310,57 @@ def cmd_group_concepts(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_generate_note(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    backend = OpenAINoteSynthesizer(
+        config=app_config.note_synthesis,
+        cache_dir=app_config.paths.data_dir / "notes" / "cache",
+    )
+    processor = BilingualNoteSynthesisProcessor(
+        repository=repo,
+        config=app_config.note_synthesis,
+        backend=backend,
+        output_root=app_config.paths.data_dir / "notes" / "drafts",
+    )
+    report = processor.generate(
+        lecture_id=args.lecture_id,
+        claim_run_pk=args.claim_run_pk,
+        grouping_run_pk=args.grouping_run_pk,
+    )
+    print(f"lecture_id={report.lecture_id}")
+    print(f"canonical_pk={report.canonical_pk}")
+    print(f"claim_run_pk={report.claim_run_pk}")
+    print(f"grouping_run_pk={report.grouping_run_pk}")
+    print(f"note_run_pk={report.note_run_pk}")
+    print(f"contract_version={report.contract_version}")
+    print(f"generator_version={report.generator_version}")
+    print(f"model={report.model}")
+    print(f"prompt_version={report.prompt_version}")
+    print(f"input_hash={report.input_hash}")
+    print(f"section_count={report.section_count}")
+    print(f"claim_count={report.claim_count}")
+    print(f"summary_pair_count={report.summary_pair_count}")
+    print(f"academic_count={report.academic_count}")
+    print(f"lab_procedure_count={report.lab_procedure_count}")
+    print(f"administrative_count={report.administrative_count}")
+    print(f"other_count={report.other_count}")
+    print(f"cache_hit_count={report.cache_hit_count}")
+    print(f"provider_call_count={report.provider_call_count}")
+    print(f"repair_call_count={report.repair_call_count}")
+    if report.input_tokens is not None:
+        print(f"input_tokens={report.input_tokens}")
+    if report.output_tokens is not None:
+        print(f"output_tokens={report.output_tokens}")
+    if report.estimated_cost_usd is not None:
+        print(f"estimated_cost_usd={report.estimated_cost_usd:.8f}")
+    print(f"reused={str(report.reused).lower()}")
+    print(f"artifact_path={report.artifact_path}")
+    print(f"artifact_sha256={report.artifact_sha256}")
+    print(f"preview_path={report.preview_path}")
+    print(f"preview_sha256={report.preview_sha256}")
+    return 0
+
+
 def cmd_list_canonical_transcripts(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -2025,6 +2080,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pin the completed atomic-claim extraction run to group",
     )
     group_concepts.set_defaults(func=cmd_group_concepts)
+
+    generate_note = sub.add_parser(
+        "generate-note",
+        help="Generate a grounded bilingual Stage 9 draft from pinned Stage 8 claim/grouping runs",
+    )
+    generate_note.add_argument("--lecture-id", required=True)
+    generate_note.add_argument("--claim-run-pk", required=True)
+    generate_note.add_argument("--grouping-run-pk", required=True)
+    generate_note.set_defaults(func=cmd_generate_note)
 
     list_canonical = sub.add_parser(
         "list-canonical-transcripts",
