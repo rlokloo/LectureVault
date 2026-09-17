@@ -46,6 +46,14 @@ from .models import (
     BenchmarkSample,
     GoldReferenceVersion,
     BenchmarkEvaluationRun,
+    ClaimExtractionRun,
+    AtomicClaim,
+    ClaimEvidenceSpan,
+    ClaimAmbiguityDependency,
+    ClaimRelation,
+    ConceptGroupingRun,
+    ConceptGroup,
+    ConceptGroupMembership,
 )
 
 
@@ -126,6 +134,39 @@ def _row_to_model_run(row: sqlite3.Row) -> ModelRun:
 def _row_to_cost_usage(row: sqlite3.Row) -> CostUsage:
     return CostUsage(**dict(row))
 
+
+
+
+def _row_to_claim_extraction_run(row: sqlite3.Row) -> ClaimExtractionRun:
+    return ClaimExtractionRun(**dict(row))
+
+
+def _row_to_atomic_claim(row: sqlite3.Row) -> AtomicClaim:
+    return AtomicClaim(**dict(row))
+
+
+def _row_to_claim_evidence_span(row: sqlite3.Row) -> ClaimEvidenceSpan:
+    return ClaimEvidenceSpan(**dict(row))
+
+
+def _row_to_claim_ambiguity_dependency(row: sqlite3.Row) -> ClaimAmbiguityDependency:
+    return ClaimAmbiguityDependency(**dict(row))
+
+
+def _row_to_claim_relation(row: sqlite3.Row) -> ClaimRelation:
+    return ClaimRelation(**dict(row))
+
+
+def _row_to_concept_grouping_run(row: sqlite3.Row) -> ConceptGroupingRun:
+    return ConceptGroupingRun(**dict(row))
+
+
+def _row_to_concept_group(row: sqlite3.Row) -> ConceptGroup:
+    return ConceptGroup(**dict(row))
+
+
+def _row_to_concept_group_membership(row: sqlite3.Row) -> ConceptGroupMembership:
+    return ConceptGroupMembership(**dict(row))
 
 def _row_to_lexicon_build(row: sqlite3.Row) -> CourseLexiconBuild:
     return CourseLexiconBuild(**dict(row))
@@ -535,6 +576,38 @@ class LectureVaultRepository:
                     LIMIT 1
                     """,
                     (lecture_pk, artifact_type),
+                ).fetchone()
+            return _row_to_artifact(row) if row else None
+        finally:
+            conn.close()
+
+    def get_artifact_by_path(
+        self,
+        *,
+        lecture_pk: str | None,
+        artifact_type: str,
+        file_path: str | Path,
+    ) -> Artifact | None:
+        absolute_path = str(Path(file_path).resolve())
+        conn = open_connection(self.db_path)
+        try:
+            if lecture_pk is None:
+                row = conn.execute(
+                    """
+                    SELECT * FROM artifacts
+                    WHERE lecture_pk IS NULL AND artifact_type = ? AND file_path = ?
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (artifact_type, absolute_path),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT * FROM artifacts
+                    WHERE lecture_pk = ? AND artifact_type = ? AND file_path = ?
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (lecture_pk, artifact_type, absolute_path),
                 ).fetchone()
             return _row_to_artifact(row) if row else None
         finally:
@@ -2565,6 +2638,17 @@ class LectureVaultRepository:
             assert created is not None
             return _row_to_golden_transcript_version(created)
 
+    def get_golden_transcript_version(self, golden_pk: str) -> GoldenTranscriptVersion | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM golden_transcript_versions WHERE golden_pk = ?",
+                (golden_pk,),
+            ).fetchone()
+            return None if row is None else _row_to_golden_transcript_version(row)
+        finally:
+            conn.close()
+
     def list_golden_transcript_versions(self, lecture_pk: str) -> list[GoldenTranscriptVersion]:
         conn = open_connection(self.db_path)
         try:
@@ -2828,5 +2912,833 @@ class LectureVaultRepository:
                 (lecture_pk,),
             ).fetchall()
             return [_row_to_benchmark_evaluation_run(row) for row in rows]
+        finally:
+            conn.close()
+
+
+    # Stage 8.0: grounded evidence and atomic claim foundation.
+    def create_claim_extraction_run(
+        self,
+        *,
+        lecture_pk: str,
+        canonical_pk: str,
+        canonical_sha256: str,
+        canonical_text_sha256: str,
+        contract_version: str,
+        extractor_version: str,
+        input_hash: str,
+        model_run_pk: str | None = None,
+        status: str = "PREPARED",
+    ) -> tuple[ClaimExtractionRun, bool]:
+        canonical_sha = canonical_sha256.strip().lower()
+        text_sha = canonical_text_sha256.strip().lower()
+        contract = contract_version.strip()
+        extractor = extractor_version.strip()
+        identity_hash = input_hash.strip().lower()
+        normalized_status = status.strip().upper()
+        if not all((canonical_sha, text_sha, contract, extractor, identity_hash)):
+            raise ValueError("Stage 8 extraction-run identity fields are required")
+        if normalized_status not in {"PREPARED", "COMPLETED", "FAILED"}:
+            raise ValueError(f"Unsupported extraction run status: {status}")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            canonical = conn.execute(
+                "SELECT * FROM golden_transcript_versions WHERE golden_pk = ?",
+                (canonical_pk,),
+            ).fetchone()
+            if canonical is None:
+                raise KeyError(f"Canonical transcript not found: {canonical_pk}")
+            if canonical["lecture_pk"] != lecture_pk:
+                raise ValueError("Canonical transcript belongs to a different lecture")
+            if canonical["sha256"].lower() != canonical_sha:
+                raise ValueError("Canonical artifact SHA-256 mismatch")
+            from lecturevault.knowledge.evidence import load_canonical_evidence_document
+
+            canonical_version = _row_to_golden_transcript_version(canonical)
+            load_canonical_evidence_document(
+                canonical_version,
+                expected_text_sha256=text_sha,
+            )
+            if model_run_pk is not None:
+                model_run = conn.execute(
+                    "SELECT lecture_pk FROM model_runs WHERE model_run_pk = ?",
+                    (model_run_pk,),
+                ).fetchone()
+                if model_run is None:
+                    raise KeyError(f"Model run not found: {model_run_pk}")
+                if model_run["lecture_pk"] not in {None, lecture_pk}:
+                    raise ValueError("Model run belongs to a different lecture")
+            existing = conn.execute(
+                """
+                SELECT * FROM claim_extraction_runs
+                WHERE canonical_pk = ? AND contract_version = ?
+                  AND extractor_version = ? AND input_hash = ?
+                """,
+                (canonical_pk, contract, extractor, identity_hash),
+            ).fetchone()
+            if existing is not None:
+                item = _row_to_claim_extraction_run(existing)
+                if (
+                    item.lecture_pk != lecture_pk
+                    or item.canonical_sha256 != canonical_sha
+                    or item.canonical_text_sha256 != text_sha
+                    or (model_run_pk is not None and item.model_run_pk != model_run_pk)
+                ):
+                    raise ValueError("Existing Stage 8 extraction-run identity points to different provenance")
+                return item, True
+            pk = new_pk("claimrun")
+            conn.execute(
+                """
+                INSERT INTO claim_extraction_runs(
+                    run_pk, lecture_pk, canonical_pk, canonical_sha256,
+                    canonical_text_sha256, contract_version, extractor_version,
+                    input_hash, model_run_pk, status, created_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pk, lecture_pk, canonical_pk, canonical_sha, text_sha,
+                    contract, extractor, identity_hash, model_run_pk,
+                    normalized_status, now, now if normalized_status != "PREPARED" else None,
+                ),
+            )
+            row = conn.execute("SELECT * FROM claim_extraction_runs WHERE run_pk = ?", (pk,)).fetchone()
+            assert row is not None
+            return _row_to_claim_extraction_run(row), False
+
+    def get_claim_extraction_run(self, run_pk: str) -> ClaimExtractionRun | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM claim_extraction_runs WHERE run_pk = ?",
+                (run_pk,),
+            ).fetchone()
+            return None if row is None else _row_to_claim_extraction_run(row)
+        finally:
+            conn.close()
+
+    def finalize_claim_extraction_run(
+        self,
+        *,
+        run_pk: str,
+        model_run_pk: str,
+    ) -> ClaimExtractionRun:
+        """Close one Stage 8 extraction run only after every stored claim is grounded.
+
+        COMPLETED means extraction/storage invariants passed. It is not a Stage 10
+        factual-verification verdict.
+        """
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute(
+                "SELECT * FROM claim_extraction_runs WHERE run_pk = ?",
+                (run_pk,),
+            ).fetchone()
+            if run is None:
+                raise KeyError(f"Claim extraction run not found: {run_pk}")
+            if run["status"] == "COMPLETED":
+                if run["model_run_pk"] != model_run_pk:
+                    raise ValueError("Completed extraction run is pinned to a different model run")
+                return _row_to_claim_extraction_run(run)
+            if run["status"] != "PREPARED":
+                raise ValueError(f"Cannot finalize extraction run from status={run['status']}")
+
+            model_run = conn.execute(
+                "SELECT * FROM model_runs WHERE model_run_pk = ?",
+                (model_run_pk,),
+            ).fetchone()
+            if model_run is None:
+                raise KeyError(f"Model run not found: {model_run_pk}")
+            if model_run["lecture_pk"] not in {None, run["lecture_pk"]}:
+                raise ValueError("Model run belongs to a different lecture")
+
+            ungrounded = conn.execute(
+                """
+                SELECT c.claim_pk
+                FROM atomic_claims c
+                LEFT JOIN claim_evidence_spans e
+                  ON e.claim_pk = c.claim_pk
+                 AND e.source_type = 'CANONICAL_TRANSCRIPT'
+                 AND e.evidence_role = 'CLAIM_SUPPORT'
+                WHERE c.run_pk = ?
+                GROUP BY c.claim_pk
+                HAVING COUNT(e.evidence_pk) = 0
+                LIMIT 1
+                """,
+                (run_pk,),
+            ).fetchone()
+            if ungrounded is not None:
+                raise ValueError(
+                    f"Cannot finalize Stage 8 run with ungrounded claim: {ungrounded['claim_pk']}"
+                )
+
+            unsafe = conn.execute(
+                """
+                SELECT c.claim_pk
+                FROM atomic_claims c
+                JOIN claim_ambiguity_dependencies d ON d.claim_pk = c.claim_pk
+                WHERE c.run_pk = ?
+                  AND c.claim_status = 'EXTRACTED'
+                  AND d.dependency_type = 'MEANING_CRITICAL'
+                  AND d.ambiguity_status_snapshot NOT IN ('AUTO_RESOLVED', 'MANUALLY_ACCEPTED')
+                LIMIT 1
+                """,
+                (run_pk,),
+            ).fetchone()
+            if unsafe is not None:
+                raise ValueError(
+                    f"Cannot finalize EXTRACTED claim with unresolved critical dependency: {unsafe['claim_pk']}"
+                )
+
+            conn.execute(
+                """
+                UPDATE claim_extraction_runs
+                SET model_run_pk = ?, status = 'COMPLETED', completed_at = ?
+                WHERE run_pk = ?
+                """,
+                (model_run_pk, now, run_pk),
+            )
+            updated = conn.execute(
+                "SELECT * FROM claim_extraction_runs WHERE run_pk = ?",
+                (run_pk,),
+            ).fetchone()
+            assert updated is not None
+            return _row_to_claim_extraction_run(updated)
+
+    def get_atomic_claim(self, claim_pk: str) -> AtomicClaim | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM atomic_claims WHERE claim_pk = ?",
+                (claim_pk,),
+            ).fetchone()
+            return None if row is None else _row_to_atomic_claim(row)
+        finally:
+            conn.close()
+
+    def create_atomic_claim(
+        self,
+        *,
+        run_pk: str,
+        claim_id: str,
+        claim_category: str,
+        claim_text: str,
+        claim_status: str,
+        source_language: str | None = None,
+        concept_key: str | None = None,
+        speaker_role: str | None = None,
+        speaker_label: str | None = None,
+        uncertainty_reason: str | None = None,
+        claim_type: str = "LECTURE_CLAIM",
+    ) -> AtomicClaim:
+        from lecturevault.knowledge.claims import (
+            CLAIM_CATEGORIES,
+            CLAIM_STATUSES,
+            CLAIM_TYPE_LECTURE,
+            normalize_enum_value,
+        )
+
+        normalized_id = claim_id.strip()
+        normalized_text = claim_text.strip()
+        normalized_type = claim_type.strip().upper()
+        category = normalize_enum_value(claim_category, allowed=CLAIM_CATEGORIES, field="claim category")
+        status = normalize_enum_value(claim_status, allowed=CLAIM_STATUSES, field="claim status")
+        if normalized_type != CLAIM_TYPE_LECTURE:
+            raise ValueError("Stage 8 atomic claims must use claim_type=LECTURE_CLAIM")
+        if not normalized_id or not normalized_text:
+            raise ValueError("claim_id and claim_text are required")
+        if status in {"UNCERTAIN", "BLOCKED"} and not (uncertainty_reason or "").strip():
+            raise ValueError(f"{status} claims require uncertainty_reason")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute("SELECT * FROM claim_extraction_runs WHERE run_pk = ?", (run_pk,)).fetchone()
+            if run is None:
+                raise KeyError(f"Claim extraction run not found: {run_pk}")
+            if run["status"] != "PREPARED":
+                raise ValueError("Claims may be added only while the extraction run is PREPARED")
+            pk = new_pk("claim")
+            conn.execute(
+                """
+                INSERT INTO atomic_claims(
+                    claim_pk, run_pk, lecture_pk, claim_id, claim_type, claim_category,
+                    claim_text, source_language, concept_key, claim_status,
+                    speaker_role, speaker_label, uncertainty_reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pk, run_pk, run["lecture_pk"], normalized_id, normalized_type, category,
+                    normalized_text, source_language, concept_key, status,
+                    speaker_role, speaker_label, uncertainty_reason, now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM atomic_claims WHERE claim_pk = ?", (pk,)).fetchone()
+            assert row is not None
+            return _row_to_atomic_claim(row)
+
+    def add_claim_evidence_span(
+        self,
+        *,
+        claim_pk: str,
+        evidence_role: str,
+        source_type: str,
+        excerpt: str,
+        source_sha256: str,
+        canonical_pk: str | None = None,
+        canonical_text_sha256: str | None = None,
+        segment_id: str | None = None,
+        start_char: int | None = None,
+        end_char: int | None = None,
+        segment_start_char: int | None = None,
+        segment_end_char: int | None = None,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+        resource_pk: str | None = None,
+        version_pk: str | None = None,
+        block_pk: str | None = None,
+        locator_json: str | None = None,
+    ) -> ClaimEvidenceSpan:
+        from lecturevault.knowledge.claims import (
+            EVIDENCE_ROLES,
+            EVIDENCE_SOURCE_TYPES,
+            normalize_enum_value,
+        )
+
+        role = normalize_enum_value(evidence_role, allowed=EVIDENCE_ROLES, field="evidence role")
+        source = normalize_enum_value(source_type, allowed=EVIDENCE_SOURCE_TYPES, field="evidence source type")
+        normalized_excerpt = excerpt.strip()
+        source_sha = source_sha256.strip().lower()
+        if not normalized_excerpt or not source_sha:
+            raise ValueError("evidence excerpt and source_sha256 are required")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            claim = conn.execute(
+                """
+                SELECT c.*, r.canonical_pk AS run_canonical_pk,
+                       r.canonical_text_sha256 AS run_text_sha, r.status AS run_status,
+                       l.course_pk AS lecture_course_pk
+                FROM atomic_claims c
+                JOIN claim_extraction_runs r ON r.run_pk = c.run_pk
+                JOIN lectures l ON l.lecture_pk = c.lecture_pk
+                WHERE c.claim_pk = ?
+                """,
+                (claim_pk,),
+            ).fetchone()
+            if claim is None:
+                raise KeyError(f"Atomic claim not found: {claim_pk}")
+            if claim["run_status"] != "PREPARED":
+                raise ValueError("Evidence may be added only while the extraction run is PREPARED")
+
+            if source == "CANONICAL_TRANSCRIPT":
+                if role != "CLAIM_SUPPORT":
+                    raise ValueError("Canonical transcript evidence must use CLAIM_SUPPORT")
+                if canonical_pk != claim["run_canonical_pk"]:
+                    raise ValueError("Transcript evidence must reference the extraction run Canonical")
+                normalized_text_sha = (canonical_text_sha256 or "").strip().lower()
+                if normalized_text_sha != claim["run_text_sha"] or source_sha != claim["run_text_sha"]:
+                    raise ValueError("Canonical text SHA-256 mismatch")
+                if start_char is None or end_char is None or int(start_char) < 0 or int(end_char) <= int(start_char):
+                    raise ValueError("Canonical transcript evidence requires a valid absolute char span")
+                if any(value is not None for value in (resource_pk, version_pk, block_pk)):
+                    raise ValueError("Canonical transcript evidence cannot reference resource provenance")
+
+                canonical_row = conn.execute(
+                    "SELECT * FROM golden_transcript_versions WHERE golden_pk = ?",
+                    (canonical_pk,),
+                ).fetchone()
+                if canonical_row is None:
+                    raise KeyError(f"Canonical transcript not found: {canonical_pk}")
+                from lecturevault.knowledge.evidence import load_canonical_evidence_document
+
+                document = load_canonical_evidence_document(
+                    _row_to_golden_transcript_version(canonical_row),
+                    expected_text_sha256=claim["run_text_sha"],
+                )
+                location = document.locate_span(
+                    start_char=int(start_char),
+                    end_char=int(end_char),
+                    expected_excerpt=excerpt,
+                    segment_id=segment_id,
+                )
+                if segment_start_char is not None and int(segment_start_char) != location.segment_start_char:
+                    raise ValueError("Canonical segment_start_char does not match the exact located span")
+                if segment_end_char is not None and int(segment_end_char) != location.segment_end_char:
+                    raise ValueError("Canonical segment_end_char does not match the exact located span")
+                if start_sec is not None and float(start_sec) != location.start_sec:
+                    raise ValueError("Canonical start_sec must equal the source chunk evidence envelope")
+                if end_sec is not None and float(end_sec) != location.end_sec:
+                    raise ValueError("Canonical end_sec must equal the source chunk evidence envelope")
+
+                segment_id = location.segment_id
+                start_char = location.start_char
+                end_char = location.end_char
+                segment_start_char = location.segment_start_char
+                segment_end_char = location.segment_end_char
+                normalized_excerpt = location.excerpt
+                start_sec = location.start_sec
+                end_sec = location.end_sec
+                locator_json = location.locator_json()
+            else:
+                if role not in {"RESOURCE_CONTEXT", "CONFLICT_CONTEXT"}:
+                    raise ValueError("Resource evidence cannot be the primary CLAIM_SUPPORT")
+                if not (resource_pk and version_pk and block_pk):
+                    raise ValueError("Resource evidence requires exact resource/version/block provenance")
+                if any(value is not None for value in (canonical_pk, canonical_text_sha256, start_char, end_char)):
+                    raise ValueError("Resource evidence cannot use Canonical char provenance")
+                block = conn.execute(
+                    """
+                    SELECT b.*, rv.sha256 AS version_sha, r.course_pk AS resource_course_pk
+                    FROM resource_blocks b
+                    JOIN resource_versions rv ON rv.version_pk = b.version_pk
+                    JOIN resources r ON r.resource_pk = b.resource_pk
+                    WHERE b.block_pk = ?
+                    """,
+                    (block_pk,),
+                ).fetchone()
+                if block is None:
+                    raise KeyError(f"Resource block not found: {block_pk}")
+                if block["resource_pk"] != resource_pk or block["version_pk"] != version_pk:
+                    raise ValueError("Resource evidence provenance does not match the block")
+                if block["resource_course_pk"] != claim["lecture_course_pk"]:
+                    raise ValueError("Resource evidence belongs to a different course")
+                if block["version_sha"].lower() != source_sha:
+                    raise ValueError("Resource version SHA-256 mismatch")
+                if source == "PRIMARY_RESOURCE":
+                    binding = conn.execute(
+                        """
+                        SELECT binding_pk FROM lecture_resource_bindings
+                        WHERE lecture_pk = ? AND resource_pk = ? AND version_pk = ? AND role = 'PRIMARY'
+                        """,
+                        (claim["lecture_pk"], resource_pk, version_pk),
+                    ).fetchone()
+                    if binding is None:
+                        raise ValueError("PRIMARY_RESOURCE evidence must reference the exact bound PRIMARY version")
+
+            pk = new_pk("claimev")
+            conn.execute(
+                """
+                INSERT INTO claim_evidence_spans(
+                    evidence_pk, claim_pk, evidence_role, source_type,
+                    canonical_pk, canonical_text_sha256, segment_id,
+                    start_char, end_char, segment_start_char, segment_end_char,
+                    excerpt, start_sec, end_sec, resource_pk, version_pk, block_pk,
+                    locator_json, source_sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pk, claim_pk, role, source, canonical_pk,
+                    (canonical_text_sha256 or "").strip().lower() or None, segment_id,
+                    start_char, end_char, segment_start_char, segment_end_char,
+                    normalized_excerpt, start_sec, end_sec, resource_pk, version_pk, block_pk,
+                    locator_json, source_sha, now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM claim_evidence_spans WHERE evidence_pk = ?", (pk,)).fetchone()
+            assert row is not None
+            return _row_to_claim_evidence_span(row)
+
+    def add_claim_ambiguity_dependency(
+        self,
+        *,
+        claim_pk: str,
+        ambiguity_pk: str,
+        dependency_type: str,
+    ) -> ClaimAmbiguityDependency:
+        dep_type = dependency_type.strip().upper()
+        if dep_type not in {"MEANING_CRITICAL", "CONTEXTUAL"}:
+            raise ValueError(f"Unsupported claim ambiguity dependency: {dependency_type}")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT c.claim_status, c.lecture_pk, r.status AS run_status,
+                       a.status AS ambiguity_status, a.lecture_pk AS ambiguity_lecture_pk
+                FROM atomic_claims c
+                JOIN claim_extraction_runs r ON r.run_pk = c.run_pk
+                JOIN transcript_ambiguities a ON a.ambiguity_pk = ?
+                WHERE c.claim_pk = ?
+                """,
+                (ambiguity_pk, claim_pk),
+            ).fetchone()
+            if row is None:
+                claim_exists = conn.execute("SELECT 1 FROM atomic_claims WHERE claim_pk = ?", (claim_pk,)).fetchone()
+                if claim_exists is None:
+                    raise KeyError(f"Atomic claim not found: {claim_pk}")
+                raise KeyError(f"Transcript ambiguity not found: {ambiguity_pk}")
+            if row["run_status"] != "PREPARED":
+                raise ValueError("Dependencies may be added only while the extraction run is PREPARED")
+            if row["lecture_pk"] != row["ambiguity_lecture_pk"]:
+                raise ValueError("Claim ambiguity dependency crosses lecture boundaries")
+            unresolved = row["ambiguity_status"] not in {"AUTO_RESOLVED", "MANUALLY_ACCEPTED"}
+            if dep_type == "MEANING_CRITICAL" and unresolved and row["claim_status"] == "EXTRACTED":
+                raise ValueError("EXTRACTED claim cannot depend critically on an unresolved ambiguity")
+            pk = new_pk("claimdep")
+            conn.execute(
+                """
+                INSERT INTO claim_ambiguity_dependencies(
+                    dependency_pk, claim_pk, ambiguity_pk, dependency_type,
+                    ambiguity_status_snapshot, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (pk, claim_pk, ambiguity_pk, dep_type, row["ambiguity_status"], now),
+            )
+            created = conn.execute(
+                "SELECT * FROM claim_ambiguity_dependencies WHERE dependency_pk = ?",
+                (pk,),
+            ).fetchone()
+            assert created is not None
+            return _row_to_claim_ambiguity_dependency(created)
+
+    def add_claim_relation(
+        self,
+        *,
+        run_pk: str,
+        source_claim_pk: str,
+        target_claim_pk: str,
+        relation_type: str = "OVERLAP_DUPLICATE_OF",
+    ) -> ClaimRelation:
+        relation = relation_type.strip().upper()
+        if relation != "OVERLAP_DUPLICATE_OF":
+            raise ValueError(f"Unsupported Stage 8 claim relation: {relation_type}")
+        if source_claim_pk == target_claim_pk:
+            raise ValueError("A claim cannot be an overlap duplicate of itself")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT claim_pk, run_pk FROM atomic_claims WHERE claim_pk IN (?, ?)",
+                (source_claim_pk, target_claim_pk),
+            ).fetchall()
+            if len(rows) != 2:
+                raise KeyError("Both relation claims must exist")
+            if any(row["run_pk"] != run_pk for row in rows):
+                raise ValueError("Claim relations must stay within one extraction run")
+            pk = new_pk("claimrel")
+            conn.execute(
+                """
+                INSERT INTO claim_relations(
+                    relation_pk, run_pk, source_claim_pk, target_claim_pk,
+                    relation_type, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (pk, run_pk, source_claim_pk, target_claim_pk, relation, now),
+            )
+            created = conn.execute("SELECT * FROM claim_relations WHERE relation_pk = ?", (pk,)).fetchone()
+            assert created is not None
+            return _row_to_claim_relation(created)
+
+    def list_atomic_claims(self, run_pk: str) -> list[AtomicClaim]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM atomic_claims WHERE run_pk = ? ORDER BY claim_id, claim_pk",
+                (run_pk,),
+            ).fetchall()
+            return [_row_to_atomic_claim(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_claim_evidence_spans(self, claim_pk: str) -> list[ClaimEvidenceSpan]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM claim_evidence_spans WHERE claim_pk = ? ORDER BY created_at, evidence_pk",
+                (claim_pk,),
+            ).fetchall()
+            return [_row_to_claim_evidence_span(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_claim_ambiguity_dependencies(self, claim_pk: str) -> list[ClaimAmbiguityDependency]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM claim_ambiguity_dependencies WHERE claim_pk = ? ORDER BY created_at, dependency_pk",
+                (claim_pk,),
+            ).fetchall()
+            return [_row_to_claim_ambiguity_dependency(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_claim_relations(self, run_pk: str) -> list[ClaimRelation]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM claim_relations WHERE run_pk = ? ORDER BY created_at, relation_pk",
+                (run_pk,),
+            ).fetchall()
+            return [_row_to_claim_relation(row) for row in rows]
+        finally:
+            conn.close()
+
+
+    # Stage 8.3: immutable concept grouping over a completed atomic-claim run.
+    def create_concept_grouping_run(
+        self,
+        *,
+        lecture_pk: str,
+        claim_run_pk: str,
+        claim_snapshot_sha256: str,
+        contract_version: str,
+        grouper_version: str,
+        prompt_version: str,
+        input_hash: str,
+    ) -> tuple[ConceptGroupingRun, bool]:
+        snapshot = claim_snapshot_sha256.strip().lower()
+        contract = contract_version.strip()
+        grouper = grouper_version.strip()
+        prompt = prompt_version.strip()
+        identity = input_hash.strip().lower()
+        if not all((snapshot, contract, grouper, prompt, identity)):
+            raise ValueError("Concept grouping identity fields are required")
+        if any(len(value) != 64 for value in (snapshot, identity)):
+            raise ValueError("Concept grouping hashes must be SHA-256 hex strings")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            source = conn.execute(
+                "SELECT * FROM claim_extraction_runs WHERE run_pk = ?",
+                (claim_run_pk,),
+            ).fetchone()
+            if source is None:
+                raise KeyError(f"Claim extraction run not found: {claim_run_pk}")
+            if source["lecture_pk"] != lecture_pk:
+                raise ValueError("Claim extraction run belongs to a different lecture")
+            if source["status"] != "COMPLETED":
+                raise ValueError("Concept grouping requires a COMPLETED claim extraction run")
+            existing = conn.execute(
+                """
+                SELECT * FROM concept_grouping_runs
+                WHERE claim_run_pk = ? AND contract_version = ?
+                  AND grouper_version = ? AND input_hash = ?
+                """,
+                (claim_run_pk, contract, grouper, identity),
+            ).fetchone()
+            if existing is not None:
+                item = _row_to_concept_grouping_run(existing)
+                if (
+                    item.lecture_pk != lecture_pk
+                    or item.claim_snapshot_sha256 != snapshot
+                    or item.prompt_version != prompt
+                ):
+                    raise ValueError("Existing concept-grouping identity points to different provenance")
+                return item, True
+            pk = new_pk("conceptgrouping")
+            conn.execute(
+                """
+                INSERT INTO concept_grouping_runs(
+                    grouping_run_pk, lecture_pk, claim_run_pk, claim_snapshot_sha256,
+                    contract_version, grouper_version, prompt_version, input_hash,
+                    status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?)
+                """,
+                (pk, lecture_pk, claim_run_pk, snapshot, contract, grouper, prompt, identity, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM concept_grouping_runs WHERE grouping_run_pk = ?", (pk,)
+            ).fetchone()
+            assert row is not None
+            return _row_to_concept_grouping_run(row), False
+
+    def get_concept_grouping_run(self, grouping_run_pk: str) -> ConceptGroupingRun | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM concept_grouping_runs WHERE grouping_run_pk = ?",
+                (grouping_run_pk,),
+            ).fetchone()
+            return None if row is None else _row_to_concept_grouping_run(row)
+        finally:
+            conn.close()
+
+    def create_concept_group(
+        self,
+        *,
+        grouping_run_pk: str,
+        concept_id: str,
+        display_name: str,
+        normalized_name: str,
+        concept_class: str,
+        sort_order: int,
+    ) -> ConceptGroup:
+        cid = concept_id.strip()
+        display = " ".join(display_name.split())
+        normalized = " ".join(normalized_name.split()).lower()
+        klass = concept_class.strip().upper()
+        if not cid or not display or not normalized:
+            raise ValueError("Concept id/display/normalized name are required")
+        if klass not in {"ACADEMIC", "LAB_PROCEDURE", "ADMINISTRATIVE", "OTHER"}:
+            raise ValueError(f"Unsupported concept class: {concept_class}")
+        if int(sort_order) <= 0:
+            raise ValueError("Concept sort_order must be positive")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute(
+                "SELECT status FROM concept_grouping_runs WHERE grouping_run_pk = ?",
+                (grouping_run_pk,),
+            ).fetchone()
+            if run is None:
+                raise KeyError(f"Concept grouping run not found: {grouping_run_pk}")
+            if run["status"] != "PREPARED":
+                raise ValueError("Concept groups may be created only while run is PREPARED")
+            pk = new_pk("concept")
+            conn.execute(
+                """
+                INSERT INTO concept_groups(
+                    concept_pk, grouping_run_pk, concept_id, display_name,
+                    normalized_name, concept_class, sort_order, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (pk, grouping_run_pk, cid, display, normalized, klass, int(sort_order), now),
+            )
+            row = conn.execute("SELECT * FROM concept_groups WHERE concept_pk = ?", (pk,)).fetchone()
+            assert row is not None
+            return _row_to_concept_group(row)
+
+    def add_concept_group_membership(
+        self,
+        *,
+        grouping_run_pk: str,
+        concept_pk: str,
+        claim_pk: str,
+        member_order: int,
+    ) -> ConceptGroupMembership:
+        if int(member_order) <= 0:
+            raise ValueError("Concept member_order must be positive")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT gr.status, gr.claim_run_pk AS source_claim_run_pk,
+                       cg.grouping_run_pk AS concept_run_pk, cg.concept_class,
+                       ac.run_pk AS atomic_claim_run_pk
+                FROM concept_grouping_runs gr
+                JOIN concept_groups cg ON cg.concept_pk = ?
+                JOIN atomic_claims ac ON ac.claim_pk = ?
+                WHERE gr.grouping_run_pk = ?
+                """,
+                (concept_pk, claim_pk, grouping_run_pk),
+            ).fetchone()
+            if row is None:
+                raise KeyError("Grouping run, concept, or atomic claim was not found")
+            if row["status"] != "PREPARED":
+                raise ValueError("Concept memberships may be created only while run is PREPARED")
+            if row["concept_run_pk"] != grouping_run_pk:
+                raise ValueError("Concept belongs to a different grouping run")
+            if row["atomic_claim_run_pk"] != row["source_claim_run_pk"]:
+                raise ValueError("Atomic claim belongs to a different claim extraction run")
+            pk = new_pk("conceptmember")
+            conn.execute(
+                """
+                INSERT INTO concept_group_memberships(
+                    membership_pk, grouping_run_pk, concept_pk, claim_pk,
+                    member_order, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (pk, grouping_run_pk, concept_pk, claim_pk, int(member_order), now),
+            )
+            created = conn.execute(
+                "SELECT * FROM concept_group_memberships WHERE membership_pk = ?", (pk,)
+            ).fetchone()
+            assert created is not None
+            return _row_to_concept_group_membership(created)
+
+    def finalize_concept_grouping_run(
+        self,
+        *,
+        grouping_run_pk: str,
+        model_run_pk: str | None,
+        artifact_path: str | Path,
+        artifact_sha256: str,
+    ) -> ConceptGroupingRun:
+        artifact = str(Path(artifact_path).resolve())
+        sha = artifact_sha256.strip().lower()
+        if len(sha) != 64:
+            raise ValueError("Concept grouping artifact_sha256 must be SHA-256")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute(
+                "SELECT * FROM concept_grouping_runs WHERE grouping_run_pk = ?",
+                (grouping_run_pk,),
+            ).fetchone()
+            if run is None:
+                raise KeyError(f"Concept grouping run not found: {grouping_run_pk}")
+            if run["status"] == "COMPLETED":
+                return _row_to_concept_grouping_run(run)
+            if run["status"] != "PREPARED":
+                raise ValueError(f"Cannot finalize grouping run from {run['status']}")
+            total_claims = conn.execute(
+                "SELECT COUNT(*) AS n FROM atomic_claims WHERE run_pk = ?",
+                (run["claim_run_pk"],),
+            ).fetchone()["n"]
+            membership_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM concept_group_memberships WHERE grouping_run_pk = ?",
+                (grouping_run_pk,),
+            ).fetchone()["n"]
+            group_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM concept_groups WHERE grouping_run_pk = ?",
+                (grouping_run_pk,),
+            ).fetchone()["n"]
+            if total_claims <= 0 or group_count <= 0 or membership_count != total_claims:
+                raise ValueError(
+                    f"Concept grouping must cover every atomic claim exactly once: claims={total_claims}, memberships={membership_count}, groups={group_count}"
+                )
+            broken = conn.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM claim_relations r
+                JOIN concept_group_memberships sm ON sm.claim_pk = r.source_claim_pk
+                    AND sm.grouping_run_pk = ?
+                JOIN concept_group_memberships tm ON tm.claim_pk = r.target_claim_pk
+                    AND tm.grouping_run_pk = ?
+                WHERE r.run_pk = ? AND r.relation_type = 'OVERLAP_DUPLICATE_OF'
+                  AND sm.concept_pk != tm.concept_pk
+                """,
+                (grouping_run_pk, grouping_run_pk, run["claim_run_pk"]),
+            ).fetchone()["n"]
+            if broken:
+                raise ValueError("Overlap-duplicate claims must belong to the same concept group")
+            if model_run_pk is not None:
+                model = conn.execute(
+                    "SELECT lecture_pk FROM model_runs WHERE model_run_pk = ?", (model_run_pk,)
+                ).fetchone()
+                if model is None:
+                    raise KeyError(f"Model run not found: {model_run_pk}")
+                if model["lecture_pk"] not in {None, run["lecture_pk"]}:
+                    raise ValueError("Model run belongs to a different lecture")
+            conn.execute(
+                """
+                UPDATE concept_grouping_runs
+                SET model_run_pk = ?, status = 'COMPLETED', artifact_path = ?,
+                    artifact_sha256 = ?, completed_at = ?
+                WHERE grouping_run_pk = ?
+                """,
+                (model_run_pk, artifact, sha, now, grouping_run_pk),
+            )
+            updated = conn.execute(
+                "SELECT * FROM concept_grouping_runs WHERE grouping_run_pk = ?",
+                (grouping_run_pk,),
+            ).fetchone()
+            assert updated is not None
+            return _row_to_concept_grouping_run(updated)
+
+    def list_concept_groups(self, grouping_run_pk: str) -> list[ConceptGroup]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM concept_groups WHERE grouping_run_pk = ? ORDER BY sort_order, concept_pk",
+                (grouping_run_pk,),
+            ).fetchall()
+            return [_row_to_concept_group(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_concept_group_memberships(self, grouping_run_pk: str) -> list[ConceptGroupMembership]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT * FROM concept_group_memberships
+                WHERE grouping_run_pk = ? ORDER BY concept_pk, member_order, membership_pk
+                """,
+                (grouping_run_pk,),
+            ).fetchall()
+            return [_row_to_concept_group_membership(row) for row in rows]
         finally:
             conn.close()

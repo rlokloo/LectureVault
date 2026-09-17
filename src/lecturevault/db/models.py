@@ -427,3 +427,121 @@ class BenchmarkEvaluationRun:
     report_path: str
     sha256: str
     created_at: str
+
+
+@dataclass(frozen=True)
+class ClaimExtractionRun:
+    run_pk: str
+    lecture_pk: str
+    canonical_pk: str
+    canonical_sha256: str
+    canonical_text_sha256: str
+    contract_version: str
+    extractor_version: str
+    input_hash: str
+    model_run_pk: str | None
+    status: str
+    created_at: str
+    completed_at: str | None
+
+
+@dataclass(frozen=True)
+class AtomicClaim:
+    claim_pk: str
+    run_pk: str
+    lecture_pk: str
+    claim_id: str
+    claim_type: str
+    claim_category: str
+    claim_text: str
+    source_language: str | None
+    concept_key: str | None
+    claim_status: str
+    speaker_role: str | None
+    speaker_label: str | None
+    uncertainty_reason: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class ClaimEvidenceSpan:
+    evidence_pk: str
+    claim_pk: str
+    evidence_role: str
+    source_type: str
+    canonical_pk: str | None
+    canonical_text_sha256: str | None
+    segment_id: str | None
+    start_char: int | None
+    end_char: int | None
+    segment_start_char: int | None
+    segment_end_char: int | None
+    excerpt: str
+    start_sec: float | None
+    end_sec: float | None
+    resource_pk: str | None
+    version_pk: str | None
+    block_pk: str | None
+    locator_json: str | None
+    source_sha256: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class ClaimAmbiguityDependency:
+    dependency_pk: str
+    claim_pk: str
+    ambiguity_pk: str
+    dependency_type: str
+    ambiguity_status_snapshot: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class ClaimRelation:
+    relation_pk: str
+    run_pk: str
+    source_claim_pk: str
+    target_claim_pk: str
+    relation_type: str
+    created_at: str
+
+@dataclass(frozen=True)
+class ConceptGroupingRun:
+    grouping_run_pk: str
+    lecture_pk: str
+    claim_run_pk: str
+    claim_snapshot_sha256: str
+    contract_version: str
+    grouper_version: str
+    prompt_version: str
+    input_hash: str
+    model_run_pk: str | None
+    status: str
+    artifact_path: str | None
+    artifact_sha256: str | None
+    created_at: str
+    completed_at: str | None
+
+
+@dataclass(frozen=True)
+class ConceptGroup:
+    concept_pk: str
+    grouping_run_pk: str
+    concept_id: str
+    display_name: str
+    normalized_name: str
+    concept_class: str
+    sort_order: int
+    created_at: str
+
+
+@dataclass(frozen=True)
+class ConceptGroupMembership:
+    membership_pk: str
+    grouping_run_pk: str
+    concept_pk: str
+    claim_pk: str
+    member_order: int
+    created_at: str
+

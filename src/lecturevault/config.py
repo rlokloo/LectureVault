@@ -164,6 +164,40 @@ class AmbiguityResolutionConfig:
 
 
 @dataclass(frozen=True)
+class ClaimExtractionConfig:
+    provider: str = "openai"
+    model: str = "gpt-5.6-terra"
+    api_key_env: str = "OPENAI_API_KEY"
+    timeout_sec: float = 180.0
+    max_retries: int = 2
+    reasoning_effort: str = "medium"
+    prompt_version: str = "stage821-atomic-claims-v2"
+    cache_enabled: bool = True
+    max_claims_per_segment: int = 24
+    primary_context_blocks: int = 6
+    primary_context_excerpt_chars: int = 900
+    input_price_per_million_usd: float = 2.0
+    output_price_per_million_usd: float = 12.0
+    pricing_version: str = "2026-09-17"
+
+
+@dataclass(frozen=True)
+class ConceptGroupingConfig:
+    provider: str = "openai"
+    model: str = "gpt-5.6-terra"
+    api_key_env: str = "OPENAI_API_KEY"
+    timeout_sec: float = 180.0
+    max_retries: int = 2
+    reasoning_effort: str = "medium"
+    prompt_version: str = "stage831-concept-grouping-v2"
+    cache_enabled: bool = True
+    max_groups: int = 64
+    input_price_per_million_usd: float = 2.0
+    output_price_per_million_usd: float = 12.0
+    pricing_version: str = "2026-09-17"
+
+
+@dataclass(frozen=True)
 class TranscriptionConfig:
     provider: str = "openai"
     model: str = "gpt-transcribe"
@@ -188,6 +222,8 @@ class AppConfig:
     semantic_routing: SemanticRoutingConfig = field(default_factory=SemanticRoutingConfig)
     ambiguity_detection: AmbiguityDetectionConfig = field(default_factory=AmbiguityDetectionConfig)
     ambiguity_resolution: AmbiguityResolutionConfig = field(default_factory=AmbiguityResolutionConfig)
+    claim_extraction: ClaimExtractionConfig = field(default_factory=ClaimExtractionConfig)
+    concept_grouping: ConceptGroupingConfig = field(default_factory=ConceptGroupingConfig)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
 
 
@@ -241,6 +277,8 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
     semantic_raw = raw.get("semantic_routing", {})
     ambiguity_raw = raw.get("ambiguity_detection", {})
     resolution_raw = raw.get("ambiguity_resolution", {})
+    claim_raw = raw.get("claim_extraction", {})
+    concept_grouping_raw = raw.get("concept_grouping", {})
     transcription_raw = raw.get("transcription", {})
 
     # app.yaml is expected under <project_root>/config/app.yaml.
@@ -385,6 +423,36 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             code_identifier_auto_context_score_threshold=float(resolution_raw.get("code_identifier_auto_context_score_threshold", 0.75)),
             code_identifier_auto_final_score_threshold=float(resolution_raw.get("code_identifier_auto_final_score_threshold", 0.93)),
             code_identifier_auto_candidate_margin=float(resolution_raw.get("code_identifier_auto_candidate_margin", 0.12)),
+        ),
+        claim_extraction=ClaimExtractionConfig(
+            provider=str(claim_raw.get("provider", "openai")),
+            model=str(claim_raw.get("model", "gpt-5.6-terra")),
+            api_key_env=str(claim_raw.get("api_key_env", "OPENAI_API_KEY")),
+            timeout_sec=float(claim_raw.get("timeout_sec", 180.0)),
+            max_retries=int(claim_raw.get("max_retries", 2)),
+            reasoning_effort=str(claim_raw.get("reasoning_effort", "medium")),
+            prompt_version=str(claim_raw.get("prompt_version", "stage821-atomic-claims-v2")),
+            cache_enabled=bool(claim_raw.get("cache_enabled", True)),
+            max_claims_per_segment=max(1, int(claim_raw.get("max_claims_per_segment", 24))),
+            primary_context_blocks=max(0, int(claim_raw.get("primary_context_blocks", 6))),
+            primary_context_excerpt_chars=max(120, int(claim_raw.get("primary_context_excerpt_chars", 900))),
+            input_price_per_million_usd=float(claim_raw.get("input_price_per_million_usd", 2.0)),
+            output_price_per_million_usd=float(claim_raw.get("output_price_per_million_usd", 12.0)),
+            pricing_version=str(claim_raw.get("pricing_version", "2026-09-17")),
+        ),
+        concept_grouping=ConceptGroupingConfig(
+            provider=str(concept_grouping_raw.get("provider", "openai")),
+            model=str(concept_grouping_raw.get("model", "gpt-5.6-terra")),
+            api_key_env=str(concept_grouping_raw.get("api_key_env", "OPENAI_API_KEY")),
+            timeout_sec=float(concept_grouping_raw.get("timeout_sec", 180.0)),
+            max_retries=int(concept_grouping_raw.get("max_retries", 2)),
+            reasoning_effort=str(concept_grouping_raw.get("reasoning_effort", "medium")),
+            prompt_version=str(concept_grouping_raw.get("prompt_version", "stage831-concept-grouping-v2")),
+            cache_enabled=bool(concept_grouping_raw.get("cache_enabled", True)),
+            max_groups=max(1, int(concept_grouping_raw.get("max_groups", 64))),
+            input_price_per_million_usd=float(concept_grouping_raw.get("input_price_per_million_usd", 2.0)),
+            output_price_per_million_usd=float(concept_grouping_raw.get("output_price_per_million_usd", 12.0)),
+            pricing_version=str(concept_grouping_raw.get("pricing_version", "2026-09-17")),
         ),
         transcription=TranscriptionConfig(
             provider=str(transcription_raw.get("provider", "openai")),

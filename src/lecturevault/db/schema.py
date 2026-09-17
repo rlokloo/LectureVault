@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 
 
 SCHEMA_SQL = """
@@ -492,6 +492,157 @@ CREATE TABLE IF NOT EXISTS model_runs (
     created_at TEXT NOT NULL
 );
 
+
+
+-- Stage 8.0 grounded-evidence/atomic-claim foundation. The earlier generic
+-- `claims`/`claim_evidence` tables are intentionally preserved for backward
+-- compatibility. Stage 8 code writes only to the normalized tables below.
+CREATE TABLE IF NOT EXISTS claim_extraction_runs (
+    run_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    canonical_pk TEXT NOT NULL REFERENCES golden_transcript_versions(golden_pk) ON DELETE RESTRICT,
+    canonical_sha256 TEXT NOT NULL,
+    canonical_text_sha256 TEXT NOT NULL,
+    contract_version TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    model_run_pk TEXT REFERENCES model_runs(model_run_pk) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK (status IN ('PREPARED', 'COMPLETED', 'FAILED')),
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE(canonical_pk, contract_version, extractor_version, input_hash)
+);
+
+CREATE TABLE IF NOT EXISTS atomic_claims (
+    claim_pk TEXT PRIMARY KEY,
+    run_pk TEXT NOT NULL REFERENCES claim_extraction_runs(run_pk) ON DELETE RESTRICT,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    claim_id TEXT NOT NULL,
+    claim_type TEXT NOT NULL CHECK (claim_type = 'LECTURE_CLAIM'),
+    claim_category TEXT NOT NULL CHECK (claim_category IN (
+        'DEFINITION', 'EXPLANATION', 'EXAMPLE', 'PROCEDURE',
+        'RESULT', 'ADMINISTRATIVE', 'OTHER'
+    )),
+    claim_text TEXT NOT NULL CHECK (length(trim(claim_text)) > 0),
+    source_language TEXT,
+    concept_key TEXT,
+    claim_status TEXT NOT NULL CHECK (claim_status IN ('EXTRACTED', 'UNCERTAIN', 'BLOCKED')),
+    speaker_role TEXT,
+    speaker_label TEXT,
+    uncertainty_reason TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(run_pk, claim_id)
+);
+
+CREATE TABLE IF NOT EXISTS claim_evidence_spans (
+    evidence_pk TEXT PRIMARY KEY,
+    claim_pk TEXT NOT NULL REFERENCES atomic_claims(claim_pk) ON DELETE RESTRICT,
+    evidence_role TEXT NOT NULL CHECK (evidence_role IN (
+        'CLAIM_SUPPORT', 'RESOURCE_CONTEXT', 'CONFLICT_CONTEXT'
+    )),
+    source_type TEXT NOT NULL CHECK (source_type IN (
+        'CANONICAL_TRANSCRIPT', 'PRIMARY_RESOURCE', 'COURSE_CONTEXT'
+    )),
+    canonical_pk TEXT REFERENCES golden_transcript_versions(golden_pk) ON DELETE RESTRICT,
+    canonical_text_sha256 TEXT,
+    segment_id TEXT,
+    start_char INTEGER CHECK (start_char IS NULL OR start_char >= 0),
+    end_char INTEGER CHECK (end_char IS NULL OR end_char >= 0),
+    segment_start_char INTEGER CHECK (segment_start_char IS NULL OR segment_start_char >= 0),
+    segment_end_char INTEGER CHECK (segment_end_char IS NULL OR segment_end_char >= 0),
+    excerpt TEXT NOT NULL CHECK (length(excerpt) > 0),
+    start_sec REAL CHECK (start_sec IS NULL OR start_sec >= 0),
+    end_sec REAL CHECK (end_sec IS NULL OR end_sec >= 0),
+    resource_pk TEXT REFERENCES resources(resource_pk) ON DELETE RESTRICT,
+    version_pk TEXT REFERENCES resource_versions(version_pk) ON DELETE RESTRICT,
+    block_pk TEXT REFERENCES resource_blocks(block_pk) ON DELETE RESTRICT,
+    locator_json TEXT,
+    source_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    CHECK (end_char IS NULL OR start_char IS NULL OR end_char > start_char),
+    CHECK (segment_end_char IS NULL OR segment_start_char IS NULL OR segment_end_char > segment_start_char),
+    CHECK (end_sec IS NULL OR start_sec IS NULL OR end_sec >= start_sec),
+    CHECK (
+        (source_type = 'CANONICAL_TRANSCRIPT'
+            AND canonical_pk IS NOT NULL
+            AND canonical_text_sha256 IS NOT NULL
+            AND start_char IS NOT NULL
+            AND end_char IS NOT NULL
+            AND resource_pk IS NULL AND version_pk IS NULL AND block_pk IS NULL
+            AND evidence_role = 'CLAIM_SUPPORT')
+        OR
+        (source_type IN ('PRIMARY_RESOURCE', 'COURSE_CONTEXT')
+            AND canonical_pk IS NULL
+            AND canonical_text_sha256 IS NULL
+            AND start_char IS NULL AND end_char IS NULL
+            AND resource_pk IS NOT NULL AND version_pk IS NOT NULL AND block_pk IS NOT NULL
+            AND evidence_role IN ('RESOURCE_CONTEXT', 'CONFLICT_CONTEXT'))
+    )
+);
+
+CREATE TABLE IF NOT EXISTS claim_ambiguity_dependencies (
+    dependency_pk TEXT PRIMARY KEY,
+    claim_pk TEXT NOT NULL REFERENCES atomic_claims(claim_pk) ON DELETE RESTRICT,
+    ambiguity_pk TEXT NOT NULL REFERENCES transcript_ambiguities(ambiguity_pk) ON DELETE RESTRICT,
+    dependency_type TEXT NOT NULL CHECK (dependency_type IN ('MEANING_CRITICAL', 'CONTEXTUAL')),
+    ambiguity_status_snapshot TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(claim_pk, ambiguity_pk, dependency_type)
+);
+
+CREATE TABLE IF NOT EXISTS claim_relations (
+    relation_pk TEXT PRIMARY KEY,
+    run_pk TEXT NOT NULL REFERENCES claim_extraction_runs(run_pk) ON DELETE RESTRICT,
+    source_claim_pk TEXT NOT NULL REFERENCES atomic_claims(claim_pk) ON DELETE RESTRICT,
+    target_claim_pk TEXT NOT NULL REFERENCES atomic_claims(claim_pk) ON DELETE RESTRICT,
+    relation_type TEXT NOT NULL CHECK (relation_type = 'OVERLAP_DUPLICATE_OF'),
+    created_at TEXT NOT NULL,
+    CHECK (source_claim_pk != target_claim_pk),
+    UNIQUE(source_claim_pk, target_claim_pk, relation_type)
+);
+
+CREATE TABLE IF NOT EXISTS concept_grouping_runs (
+    grouping_run_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    claim_run_pk TEXT NOT NULL REFERENCES claim_extraction_runs(run_pk) ON DELETE RESTRICT,
+    claim_snapshot_sha256 TEXT NOT NULL,
+    contract_version TEXT NOT NULL,
+    grouper_version TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    model_run_pk TEXT REFERENCES model_runs(model_run_pk) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK (status IN ('PREPARED', 'COMPLETED', 'FAILED')),
+    artifact_path TEXT,
+    artifact_sha256 TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE(claim_run_pk, contract_version, grouper_version, input_hash)
+);
+
+CREATE TABLE IF NOT EXISTS concept_groups (
+    concept_pk TEXT PRIMARY KEY,
+    grouping_run_pk TEXT NOT NULL REFERENCES concept_grouping_runs(grouping_run_pk) ON DELETE RESTRICT,
+    concept_id TEXT NOT NULL,
+    display_name TEXT NOT NULL CHECK (length(trim(display_name)) > 0),
+    normalized_name TEXT NOT NULL CHECK (length(trim(normalized_name)) > 0),
+    concept_class TEXT NOT NULL CHECK (concept_class IN ('ACADEMIC', 'LAB_PROCEDURE', 'ADMINISTRATIVE', 'OTHER')),
+    sort_order INTEGER NOT NULL CHECK (sort_order > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE(grouping_run_pk, concept_id),
+    UNIQUE(grouping_run_pk, concept_class, normalized_name)
+);
+
+CREATE TABLE IF NOT EXISTS concept_group_memberships (
+    membership_pk TEXT PRIMARY KEY,
+    grouping_run_pk TEXT NOT NULL REFERENCES concept_grouping_runs(grouping_run_pk) ON DELETE RESTRICT,
+    concept_pk TEXT NOT NULL REFERENCES concept_groups(concept_pk) ON DELETE RESTRICT,
+    claim_pk TEXT NOT NULL REFERENCES atomic_claims(claim_pk) ON DELETE RESTRICT,
+    member_order INTEGER NOT NULL CHECK (member_order > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE(grouping_run_pk, claim_pk),
+    UNIQUE(concept_pk, claim_pk)
+);
+
 CREATE TABLE IF NOT EXISTS evaluations (
     evaluation_pk TEXT PRIMARY KEY,
     lecture_pk TEXT REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
@@ -578,6 +729,24 @@ CREATE INDEX IF NOT EXISTS idx_gold_reference_versions_sample_version
     ON gold_reference_versions(sample_pk, version_number);
 CREATE INDEX IF NOT EXISTS idx_benchmark_evaluation_runs_lecture_created
     ON benchmark_evaluation_runs(lecture_pk, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_claim_extraction_runs_lecture_created
+    ON claim_extraction_runs(lecture_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_atomic_claims_run_status
+    ON atomic_claims(run_pk, claim_status);
+CREATE INDEX IF NOT EXISTS idx_claim_evidence_spans_claim_source
+    ON claim_evidence_spans(claim_pk, source_type);
+CREATE INDEX IF NOT EXISTS idx_claim_dependencies_claim
+    ON claim_ambiguity_dependencies(claim_pk);
+CREATE INDEX IF NOT EXISTS idx_claim_relations_run
+    ON claim_relations(run_pk);
+CREATE INDEX IF NOT EXISTS idx_concept_grouping_runs_claim_created
+    ON concept_grouping_runs(claim_run_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_concept_groups_run_order
+    ON concept_groups(grouping_run_pk, sort_order);
+CREATE INDEX IF NOT EXISTS idx_concept_memberships_run_claim
+    ON concept_group_memberships(grouping_run_pk, claim_pk);
+
 CREATE INDEX IF NOT EXISTS idx_claims_lecture_verification
     ON claims(lecture_pk, verification_status);
 """

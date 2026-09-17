@@ -21,6 +21,14 @@ from lecturevault.logging_config import configure_logging
 from lecturevault.lexicon.processor import CourseLexiconProcessor
 from lecturevault.lexicon.router import LexiconRouter
 from lecturevault.lexicon.semantic_router import OpenAISemanticLexiconRouter
+from lecturevault.knowledge.extraction import (
+    AtomicClaimExtractionProcessor,
+    OpenAIAtomicClaimExtractor,
+)
+from lecturevault.knowledge.grouping import (
+    ConceptGroupingProcessor,
+    OpenAIConceptGrouper,
+)
 from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
 from lecturevault.recorder.markers import MarkerType
@@ -1189,6 +1197,115 @@ def cmd_materialize_canonical_transcript(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_extract_claims(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    backend = OpenAIAtomicClaimExtractor(
+        config=app_config.claim_extraction,
+        cache_dir=app_config.paths.data_dir / "claims" / "cache",
+    )
+    processor = AtomicClaimExtractionProcessor(
+        repository=repo,
+        config=app_config.claim_extraction,
+        backend=backend,
+        output_root=app_config.paths.data_dir / "claims" / "atomic",
+    )
+    report = processor.extract(
+        lecture_id=args.lecture_id,
+        canonical_pk=getattr(args, "canonical_pk", None),
+        speaker_role=getattr(args, "speaker_role", None),
+        speaker_label=getattr(args, "speaker_label", None),
+    )
+    print(f"lecture_id={report.lecture_id}")
+    print(f"canonical_pk={report.canonical_pk}")
+    print(f"run_pk={report.run_pk}")
+    print(f"contract_version={report.contract_version}")
+    print(f"extractor_version={report.extractor_version}")
+    print(f"model={report.model}")
+    print(f"prompt_version={report.prompt_version}")
+    print(f"input_hash={report.input_hash}")
+    print(f"claim_count={report.claim_count}")
+    print(f"extracted_count={report.extracted_count}")
+    print(f"uncertain_count={report.uncertain_count}")
+    print(f"overlap_duplicate_count={report.overlap_duplicate_count}")
+    print(f"rejected_count={report.rejected_count}")
+    print(f"cache_hit_count={report.cache_hit_count}")
+    print(f"provider_call_count={report.provider_call_count}")
+    if report.input_tokens is not None:
+        print(f"input_tokens={report.input_tokens}")
+    if report.output_tokens is not None:
+        print(f"output_tokens={report.output_tokens}")
+    if report.estimated_cost_usd is not None:
+        print(f"estimated_cost_usd={report.estimated_cost_usd:.8f}")
+    print(f"reused={str(report.reused).lower()}")
+    if report.reused:
+        if report.source_cache_hit_count is not None:
+            print(f"source_cache_hit_count={report.source_cache_hit_count}")
+        if report.source_provider_call_count is not None:
+            print(f"source_provider_call_count={report.source_provider_call_count}")
+        if report.source_input_tokens is not None:
+            print(f"source_input_tokens={report.source_input_tokens}")
+        if report.source_output_tokens is not None:
+            print(f"source_output_tokens={report.source_output_tokens}")
+        if report.source_estimated_cost_usd is not None:
+            print(f"source_estimated_cost_usd={report.source_estimated_cost_usd:.8f}")
+    print(f"artifact_path={report.artifact_path}")
+    print(f"artifact_sha256={report.artifact_sha256}")
+    return 0
+
+
+def cmd_group_concepts(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    backend = OpenAIConceptGrouper(
+        config=app_config.concept_grouping,
+        cache_dir=app_config.paths.data_dir / "claims" / "concept_grouping_cache",
+    )
+    processor = ConceptGroupingProcessor(
+        repository=repo,
+        config=app_config.concept_grouping,
+        backend=backend,
+        output_root=app_config.paths.data_dir / "claims" / "concepts",
+    )
+    report = processor.group(
+        lecture_id=args.lecture_id,
+        claim_run_pk=args.claim_run_pk,
+    )
+    print(f"lecture_id={report.lecture_id}")
+    print(f"claim_run_pk={report.claim_run_pk}")
+    print(f"grouping_run_pk={report.grouping_run_pk}")
+    print(f"contract_version={report.contract_version}")
+    print(f"grouper_version={report.grouper_version}")
+    print(f"model={report.model}")
+    print(f"prompt_version={report.prompt_version}")
+    print(f"input_hash={report.input_hash}")
+    print(f"claim_snapshot_sha256={report.claim_snapshot_sha256}")
+    print(f"group_count={report.group_count}")
+    print(f"membership_count={report.membership_count}")
+    print(f"academic_count={report.academic_count}")
+    print(f"lab_procedure_count={report.lab_procedure_count}")
+    print(f"administrative_count={report.administrative_count}")
+    print(f"other_count={report.other_count}")
+    print(f"provider_call_count={report.provider_call_count}")
+    if report.input_tokens is not None:
+        print(f"input_tokens={report.input_tokens}")
+    if report.output_tokens is not None:
+        print(f"output_tokens={report.output_tokens}")
+    if report.estimated_cost_usd is not None:
+        print(f"estimated_cost_usd={report.estimated_cost_usd:.8f}")
+    print(f"reused={str(report.reused).lower()}")
+    if report.reused:
+        if report.source_provider_call_count is not None:
+            print(f"source_provider_call_count={report.source_provider_call_count}")
+        if report.source_input_tokens is not None:
+            print(f"source_input_tokens={report.source_input_tokens}")
+        if report.source_output_tokens is not None:
+            print(f"source_output_tokens={report.source_output_tokens}")
+        if report.source_estimated_cost_usd is not None:
+            print(f"source_estimated_cost_usd={report.source_estimated_cost_usd:.8f}")
+    print(f"artifact_path={report.artifact_path}")
+    print(f"artifact_sha256={report.artifact_sha256}")
+    return 0
+
+
 def cmd_list_canonical_transcripts(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -1877,6 +1994,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export the Stage 7.5.1 canonical materialization result to a NEW JSON file",
     )
     materialize_canonical.set_defaults(func=cmd_materialize_canonical_transcript)
+
+    extract_claims = sub.add_parser(
+        "extract-claims",
+        help="Extract grounded atomic lecture claims from one immutable Canonical Transcript",
+    )
+    extract_claims.add_argument("--lecture-id", required=True)
+    extract_claims.add_argument(
+        "--canonical-pk",
+        help="Pin one Canonical version; defaults to the latest version for the lecture",
+    )
+    extract_claims.add_argument(
+        "--speaker-role",
+        help="Explicit speaker role such as TA or PROFESSOR; defaults to UNKNOWN",
+    )
+    extract_claims.add_argument(
+        "--speaker-label",
+        help="Optional human-readable speaker label; no diarization or identity inference is performed",
+    )
+    extract_claims.set_defaults(func=cmd_extract_claims)
+
+    group_concepts = sub.add_parser(
+        "group-concepts",
+        help="Normalize and group grounded atomic claims into Stage 9-ready concept sections",
+    )
+    group_concepts.add_argument("--lecture-id", required=True)
+    group_concepts.add_argument(
+        "--claim-run-pk",
+        required=True,
+        help="Pin the completed atomic-claim extraction run to group",
+    )
+    group_concepts.set_defaults(func=cmd_group_concepts)
 
     list_canonical = sub.add_parser(
         "list-canonical-transcripts",

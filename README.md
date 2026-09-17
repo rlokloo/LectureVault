@@ -1,7 +1,7 @@
 # LectureVault
 
 LectureVault is a local-first bilingual AI lecture knowledge management system.
-The current implementation baseline is **Stage 7 / package version 0.13.0**.
+The current implementation baseline is **Stage 8.3.1 concept-class and granularity hardening / package version 0.14.5**.
 
 Implemented:
 
@@ -21,6 +21,12 @@ Implemented:
 - Stage 7.5: immutable, versioned Canonical Transcript generation from accepted resolution overlays;
 - Stage 7.6: selected-sample human Gold Reference evaluation with WER/CER and error analysis;
 - Stage 7.7: grounded PRIMARY-notebook CODE_IDENTIFIER detection and resolution support.
+- Stage 8.0: grounded-evidence and atomic-claim contract/schema foundation with Canonical/resource provenance guards.
+- Stage 8.1: immutable Canonical evidence loading, exact excerpt/span location, segment-local coordinates, and chunk-envelope validation.
+- Stage 8.2: LLM-assisted atomic claim extraction with deterministic Canonical excerpt location, PRIMARY-resource context separation, ambiguity gating, overlap-duplicate marking, and content-addressed reuse.
+- Stage 8.2.1: character-exact evidence-copy prompt hardening and invocation-vs-source reuse accounting.
+- Stage 8.3: versioned concept grouping over immutable atomic claims, with deterministic exact-key seeds, semantic cross-segment merging, concept-class separation, full-membership validation, and Stage 9-ready groups.
+- Stage 8.3.1: semantic concept-class hardening that separates claim role from concept class, permits mixed administrative mentions inside substantive concepts, and strengthens note-heading granularity against over-merge.
 
 ## Runtime baseline
 
@@ -44,6 +50,7 @@ pytest -ra
 ```bash
 lecturevault init
 ```
+
 
 ## Stage 5 — Resource ingestion
 
@@ -256,3 +263,26 @@ LLM responsibilities:
 - safe canonical phrase choice within deterministic candidate families.
 
 This keeps LectureVault auditable while using the LLM only where semantic interpretation materially improves routing quality.
+
+## Stage 8.2 — Grounded Atomic Claim Extraction
+
+Stage 8.2 extracts atomic lecture claims from an explicitly pinned immutable Canonical Transcript. The model proposes claim text plus an exact verbatim transcript excerpt; it never supplies trusted character offsets or timestamps. LectureVault Stage 8.1 deterministically resolves the excerpt to global/segment-local character coordinates and preserves only the source chunk time envelope.
+
+PRIMARY resources can be supplied as bounded context for terminology and can be stored only as `RESOURCE_CONTEXT`. A PRIMARY block cannot create a lecture claim when the corresponding transcript excerpt is absent. Pending/raw-preserving ambiguities that occur inside a claim's exact transcript evidence force that claim to `UNCERTAIN` and are stored as meaning-critical dependencies. Exact repeated evidence or claim text across overlapping chunk envelopes is marked with `OVERLAP_DUPLICATE_OF`; Stage 8.2 does not perform fuzzy/semantic deduplication.
+
+Run claim extraction explicitly:
+
+```bash
+lecturevault extract-claims \
+  --lecture-id TSDA-2026F-20260910-L01 \
+  --canonical-pk <CANONICAL_PK> \
+  --speaker-role TA \
+  --speaker-label "Lab TA"
+```
+
+If `--canonical-pk` is omitted, the latest stored Canonical version for that lecture is selected. Speaker role/label are explicit metadata only; LectureVault does not infer speaker identity or perform diarization here. Results are written under `data/claims/atomic/`, while per-segment provider responses use content-addressed cache entries under `data/claims/cache/`. Repeating an identical completed extraction reuses the immutable claim artifact.
+
+`EXTRACTED` means the Stage 8 extraction/evidence invariants passed. It does **not** mean the claim has been independently verified as academically correct; Stage 10 owns support/contradiction verification and the publication gate.
+
+See `APPLY_STAGE82.md`, `STAGE82_AUDIT.md`, and `STAGE8_CONTRACT.md`.
+
