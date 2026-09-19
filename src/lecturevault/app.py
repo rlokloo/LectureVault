@@ -33,6 +33,14 @@ from lecturevault.notes.synthesis import (
     BilingualNoteSynthesisProcessor,
     OpenAINoteSynthesizer,
 )
+from lecturevault.verification.semantic import (
+    IndependentSemanticVerificationProcessor,
+    OpenAIConceptVerifier,
+)
+from lecturevault.verification.resolution import (
+    VerificationResolutionPlanner,
+    TargetedResolutionReverifier,
+)
 from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
 from lecturevault.recorder.markers import MarkerType
@@ -1361,6 +1369,161 @@ def cmd_generate_note(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_verify_note(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    backend = OpenAIConceptVerifier(
+        config=app_config.verification,
+        cache_dir=app_config.paths.data_dir / "verification" / "cache",
+    )
+    processor = IndependentSemanticVerificationProcessor(
+        repository=repo,
+        config=app_config.verification,
+        backend=backend,
+        output_root=app_config.paths.data_dir / "verification",
+    )
+    report = processor.verify(
+        lecture_id=args.lecture_id,
+        note_run_pk=args.note_run_pk,
+    )
+    print(f"lecture_id={report.lecture_id}")
+    print(f"note_run_pk={report.note_run_pk}")
+    print(f"verification_run_pk={report.verification_run_pk}")
+    print(f"contract_version={report.contract_version}")
+    print(f"verifier_version={report.verifier_version}")
+    print(f"model={report.model}")
+    print(f"prompt_version={report.prompt_version}")
+    print(f"input_hash={report.input_hash}")
+    print(f"concept_count={report.concept_count}")
+    print(f"claim_verification_count={report.claim_verification_count}")
+    print(f"summary_verification_count={report.summary_verification_count}")
+    print(f"translation_verification_count={report.translation_verification_count}")
+    print(f"resource_consistency_count={report.resource_consistency_count}")
+    print(f"ai_enrichment_verification_count={report.ai_enrichment_verification_count}")
+    print(f"supported_count={report.supported_count}")
+    print(f"partially_supported_count={report.partially_supported_count}")
+    print(f"contradicted_count={report.contradicted_count}")
+    print(f"insufficient_evidence_count={report.insufficient_evidence_count}")
+    print(f"held_section_count={report.held_section_count}")
+    print(f"omitted_ai_enrichment_count={report.omitted_ai_enrichment_count}")
+    print(f"note_gate_status={report.note_gate_status}")
+    print(f"cache_hit_count={report.cache_hit_count}")
+    print(f"provider_call_count={report.provider_call_count}")
+    print(f"repair_call_count={report.repair_call_count}")
+    if report.input_tokens is not None:
+        print(f"input_tokens={report.input_tokens}")
+    if report.output_tokens is not None:
+        print(f"output_tokens={report.output_tokens}")
+    if report.estimated_cost_usd is not None:
+        print(f"estimated_cost_usd={report.estimated_cost_usd:.8f}")
+    print(f"reused={str(report.reused).lower()}")
+    if report.reused:
+        if report.source_provider_call_count is not None:
+            print(f"source_provider_call_count={report.source_provider_call_count}")
+        if report.source_repair_call_count is not None:
+            print(f"source_repair_call_count={report.source_repair_call_count}")
+        if report.source_input_tokens is not None:
+            print(f"source_input_tokens={report.source_input_tokens}")
+        if report.source_output_tokens is not None:
+            print(f"source_output_tokens={report.source_output_tokens}")
+        if report.source_estimated_cost_usd is not None:
+            print(f"source_estimated_cost_usd={report.source_estimated_cost_usd:.8f}")
+    print(f"report_path={report.report_path}")
+    print(f"report_sha256={report.report_sha256}")
+    print(f"preview_path={report.preview_path}")
+    print(f"preview_sha256={report.preview_sha256}")
+    print(f"gate_path={report.gate_path}")
+    print(f"gate_sha256={report.gate_sha256}")
+    return 0
+
+
+def cmd_plan_verification_resolution(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    planner = VerificationResolutionPlanner(
+        repository=repo,
+        output_root=app_config.paths.data_dir / "verification_resolution",
+    )
+    report = planner.plan(source_verification_run_pk=args.verification_run_pk)
+    print(f"resolution_run_pk={report.resolution_run_pk}")
+    print(f"source_verification_run_pk={report.source_verification_run_pk}")
+    print(f"blocker_count={report.blocker_count}")
+    print(f"proposal_count={report.proposal_count}")
+    print(f"human_required_count={report.human_required_count}")
+    print(f"auto_applied_count={report.auto_applied_count}")
+    print(f"reused={str(report.reused).lower()}")
+    print(f"artifact_path={report.artifact_path}")
+    print(f"artifact_sha256={report.artifact_sha256}")
+    return 0
+
+
+def cmd_list_verification_resolutions(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    run = repo.get_verification_resolution_run(args.resolution_run_pk)
+    if run is None:
+        raise RuntimeError(f"Resolution run not found: {args.resolution_run_pk}")
+    print(f"resolution_run_pk={run.resolution_run_pk}")
+    print(f"status={run.status}")
+    print(f"final_status={run.final_status}")
+    for r in repo.list_verification_resolutions(run.resolution_run_pk):
+        print(
+            f"resolution_pk={r.resolution_pk} result_pk={r.result_pk} action={r.action} "
+            f"state={r.approval_state} requires_human={bool(r.requires_human)}"
+        )
+    return 0
+
+
+def cmd_set_verification_resolution(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    row = repo.set_verification_resolution(
+        resolution_pk=args.resolution_pk,
+        action=args.action,
+        approval_state=args.state,
+        replacement_text=args.replacement_text,
+        replacement_text_ko=args.replacement_text_ko,
+        replacement_supporting_claim_pks=args.add_supporting_claim_pk,
+        omit_flag=True if args.omit else None,
+    )
+    print(f"resolution_pk={row.resolution_pk}")
+    print(f"action={row.action}")
+    print(f"approval_state={row.approval_state}")
+    return 0
+
+
+def cmd_reverify_resolution(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    backend = OpenAIConceptVerifier(
+        config=app_config.verification,
+        cache_dir=app_config.paths.data_dir / "verification" / "cache",
+    )
+    processor = TargetedResolutionReverifier(
+        repository=repo,
+        config=app_config.verification,
+        backend=backend,
+        verification_output_root=app_config.paths.data_dir / "verification",
+        note_output_root=app_config.paths.data_dir / "notes" / "drafts",
+        resolution_output_root=app_config.paths.data_dir / "verification_resolution",
+    )
+    report = processor.run(lecture_id=args.lecture_id, resolution_run_pk=args.resolution_run_pk)
+    print(f"resolution_run_pk={report.resolution_run_pk}")
+    print(f"resolved_note_run_pk={report.resolved_note_run_pk}")
+    print(f"verification_run_pk={report.verification_run_pk}")
+    print(f"concept_count={report.concept_count}")
+    print(f"reverified_concept_count={report.reverified_concept_count}")
+    print(f"reused_concept_count={report.reused_concept_count}")
+    print(f"provider_call_count={report.provider_call_count}")
+    if report.input_tokens is not None: print(f"input_tokens={report.input_tokens}")
+    if report.output_tokens is not None: print(f"output_tokens={report.output_tokens}")
+    if report.estimated_cost_usd is not None: print(f"estimated_cost_usd={report.estimated_cost_usd:.8f}")
+    print(f"verification_note_gate_status={report.verification_note_gate_status}")
+    print(f"final_status={report.final_status}")
+    print(f"effective_held_section_count={report.effective_held_section_count}")
+    print(f"warning_count={report.warning_count}")
+    print(f"artifact_path={report.artifact_path}")
+    print(f"artifact_sha256={report.artifact_sha256}")
+    print(f"report_path={report.report_path}")
+    print(f"report_sha256={report.report_sha256}")
+    return 0
+
+
 def cmd_list_canonical_transcripts(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -2089,6 +2252,56 @@ def build_parser() -> argparse.ArgumentParser:
     generate_note.add_argument("--claim-run-pk", required=True)
     generate_note.add_argument("--grouping-run-pk", required=True)
     generate_note.set_defaults(func=cmd_generate_note)
+
+    verify_note = sub.add_parser(
+        "verify-note",
+        help="Independently verify one completed Stage 9 bilingual note and compute publication gates",
+    )
+    verify_note.add_argument("--lecture-id", required=True)
+    verify_note.add_argument(
+        "--note-run-pk",
+        required=True,
+        help="Pin the completed Stage 9 note run to verify",
+    )
+    verify_note.set_defaults(func=cmd_verify_note)
+
+    plan_resolution = sub.add_parser(
+        "plan-verification-resolution",
+        help="Create immutable Stage 10.3 resolution proposals for blocking verification findings",
+    )
+    plan_resolution.add_argument("--verification-run-pk", required=True)
+    plan_resolution.set_defaults(func=cmd_plan_verification_resolution)
+
+    list_resolution = sub.add_parser(
+        "list-verification-resolutions",
+        help="List Stage 10.3 resolution proposals and approval state",
+    )
+    list_resolution.add_argument("--resolution-run-pk", required=True)
+    list_resolution.set_defaults(func=cmd_list_verification_resolutions)
+
+    set_resolution = sub.add_parser(
+        "set-verification-resolution",
+        help="Approve/apply/reject one verification resolution and optionally attach an immutable override",
+    )
+    set_resolution.add_argument("--resolution-pk", required=True)
+    set_resolution.add_argument("--action", choices=[
+        "REWRITE_SUMMARY_TO_EVIDENCE", "ADD_SUPPORTING_CLAIM", "REVISE_CLAIM_TO_EVIDENCE",
+        "OMIT_AI_ENRICHMENT", "ACCEPT_RESOURCE_CONFLICT", "KEEP_HOLD"
+    ])
+    set_resolution.add_argument("--state", choices=["HUMAN_APPROVED", "APPLIED", "REJECTED"], default="APPLIED")
+    set_resolution.add_argument("--replacement-text")
+    set_resolution.add_argument("--replacement-text-ko")
+    set_resolution.add_argument("--add-supporting-claim-pk", action="append", default=None)
+    set_resolution.add_argument("--omit", action="store_true")
+    set_resolution.set_defaults(func=cmd_set_verification_resolution)
+
+    reverify_resolution = sub.add_parser(
+        "reverify-resolution",
+        help="Materialize a resolved note revision and reverify only changed concepts",
+    )
+    reverify_resolution.add_argument("--lecture-id", required=True)
+    reverify_resolution.add_argument("--resolution-run-pk", required=True)
+    reverify_resolution.set_defaults(func=cmd_reverify_resolution)
 
     list_canonical = sub.add_parser(
         "list-canonical-transcripts",

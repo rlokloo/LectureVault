@@ -631,3 +631,140 @@ class NoteAIEnrichment:
     basis_type: str
     created_at: str
 
+
+@dataclass(frozen=True)
+class VerificationRun:
+    verification_run_pk: str
+    lecture_pk: str
+    canonical_pk: str
+    claim_run_pk: str
+    grouping_run_pk: str
+    note_run_pk: str
+    canonical_sha256: str
+    claim_snapshot_sha256: str
+    grouping_artifact_sha256: str
+    note_artifact_sha256: str
+    note_preview_sha256: str
+    contract_version: str
+    verifier_version: str
+    input_hash: str
+    provider: str | None
+    model: str | None
+    reasoning_effort: str | None
+    prompt_version: str | None
+    prompt_sha256: str | None
+    output_schema_sha256: str | None
+    model_run_pk: str | None
+    status: str
+    report_path: str | None
+    report_sha256: str | None
+    preview_path: str | None
+    preview_sha256: str | None
+    gate_path: str | None
+    gate_sha256: str | None
+    created_at: str
+    completed_at: str | None
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    result_pk: str
+    verification_run_pk: str
+    section_pk: str | None
+    target_type: str
+    target_pk: str
+    dimension: str
+    verdict: str
+    severity: str
+    verification_basis: str
+    rationale: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class VerificationEvidence:
+    evidence_pk: str
+    verification_run_pk: str
+    result_pk: str
+    evidence_role: str
+    source_type: str
+    claim_evidence_pk: str | None
+    claim_pk: str | None
+    summary_unit_pk: str | None
+    enrichment_pk: str | None
+    resource_pk: str | None
+    version_pk: str | None
+    block_pk: str | None
+    source_sha256: str | None
+    locator_json: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class PublicationGate:
+    gate_pk: str
+    verification_run_pk: str
+    target_type: str
+    target_pk: str
+    gate_status: str
+    reason: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class PublicationGateBlocker:
+    blocker_pk: str
+    gate_pk: str
+    result_pk: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class VerificationResolutionRun:
+    resolution_run_pk: str
+    lecture_pk: str
+    source_verification_run_pk: str
+    source_note_run_pk: str
+    contract_version: str
+    planner_version: str
+    input_hash: str
+    status: str
+    final_status: str | None
+    artifact_path: str | None
+    artifact_sha256: str | None
+    report_path: str | None
+    report_sha256: str | None
+    resolved_note_run_pk: str | None
+    targeted_verification_run_pk: str | None
+    created_at: str
+    completed_at: str | None
+
+
+@dataclass(frozen=True)
+class VerificationResolution:
+    resolution_pk: str
+    resolution_run_pk: str
+    result_pk: str
+    section_pk: str
+    action: str
+    approval_state: str
+    requires_human: int
+    rationale: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class VerificationResolutionOverride:
+    override_pk: str
+    resolution_run_pk: str
+    resolution_pk: str
+    target_type: str
+    original_target_pk: str
+    replacement_text: str | None
+    replacement_text_ko: str | None
+    replacement_supporting_claims_json: str | None
+    omit_flag: int
+    metadata_json: str
+    created_at: str
+

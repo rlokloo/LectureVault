@@ -60,6 +60,14 @@ from .models import (
     NoteSummaryUnitClaim,
     NoteClaimCoverage,
     NoteAIEnrichment,
+    VerificationRun,
+    VerificationResult,
+    VerificationEvidence,
+    PublicationGate,
+    PublicationGateBlocker,
+    VerificationResolutionRun,
+    VerificationResolution,
+    VerificationResolutionOverride,
 )
 
 
@@ -197,6 +205,38 @@ def _row_to_note_claim_coverage(row: sqlite3.Row) -> NoteClaimCoverage:
 
 def _row_to_note_ai_enrichment(row: sqlite3.Row) -> NoteAIEnrichment:
     return NoteAIEnrichment(**dict(row))
+
+
+def _row_to_verification_run(row: sqlite3.Row) -> VerificationRun:
+    return VerificationRun(**dict(row))
+
+
+def _row_to_verification_result(row: sqlite3.Row) -> VerificationResult:
+    return VerificationResult(**dict(row))
+
+
+def _row_to_verification_evidence(row: sqlite3.Row) -> VerificationEvidence:
+    return VerificationEvidence(**dict(row))
+
+
+def _row_to_publication_gate(row: sqlite3.Row) -> PublicationGate:
+    return PublicationGate(**dict(row))
+
+
+def _row_to_publication_gate_blocker(row: sqlite3.Row) -> PublicationGateBlocker:
+    return PublicationGateBlocker(**dict(row))
+
+
+def _row_to_verification_resolution_run(row: sqlite3.Row) -> VerificationResolutionRun:
+    return VerificationResolutionRun(**dict(row))
+
+
+def _row_to_verification_resolution(row: sqlite3.Row) -> VerificationResolution:
+    return VerificationResolution(**dict(row))
+
+
+def _row_to_verification_resolution_override(row: sqlite3.Row) -> VerificationResolutionOverride:
+    return VerificationResolutionOverride(**dict(row))
 
 def _row_to_lexicon_build(row: sqlite3.Row) -> CourseLexiconBuild:
     return CourseLexiconBuild(**dict(row))
@@ -4398,4 +4438,975 @@ class LectureVaultRepository:
             return [_row_to_note_ai_enrichment(row) for row in rows]
         finally:
             conn.close()
+
+
+    # ------------------------------------------------------------------
+    # Stage 10.1 independent verification foundation
+    # ------------------------------------------------------------------
+    def create_verification_run(
+        self,
+        *,
+        lecture_pk: str,
+        canonical_pk: str,
+        claim_run_pk: str,
+        grouping_run_pk: str,
+        note_run_pk: str,
+        canonical_sha256: str,
+        claim_snapshot_sha256: str,
+        grouping_artifact_sha256: str,
+        note_artifact_sha256: str,
+        note_preview_sha256: str,
+        contract_version: str,
+        verifier_version: str,
+        input_hash: str,
+        provider: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        prompt_version: str | None = None,
+        prompt_sha256: str | None = None,
+        output_schema_sha256: str | None = None,
+    ) -> tuple[VerificationRun, bool]:
+        def sha(value: str, field: str) -> str:
+            normalized = value.strip().lower()
+            if len(normalized) != 64 or any(ch not in "0123456789abcdef" for ch in normalized):
+                raise ValueError(f"{field} must be SHA-256")
+            return normalized
+
+        canonical_hash = sha(canonical_sha256, "canonical_sha256")
+        claim_hash = sha(claim_snapshot_sha256, "claim_snapshot_sha256")
+        grouping_hash = sha(grouping_artifact_sha256, "grouping_artifact_sha256")
+        note_hash = sha(note_artifact_sha256, "note_artifact_sha256")
+        preview_hash = sha(note_preview_sha256, "note_preview_sha256")
+        identity = sha(input_hash, "input_hash")
+        contract = contract_version.strip()
+        verifier = verifier_version.strip()
+        if not contract or not verifier:
+            raise ValueError("Verification contract_version and verifier_version are required")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            source = conn.execute(
+                """
+                SELECT nr.*, gr.artifact_sha256 AS current_grouping_artifact_sha256
+                FROM note_generation_runs nr
+                JOIN concept_grouping_runs gr ON gr.grouping_run_pk = nr.grouping_run_pk
+                WHERE nr.note_run_pk = ? AND nr.lecture_pk = ?
+                """,
+                (note_run_pk, lecture_pk),
+            ).fetchone()
+            if source is None:
+                raise KeyError("Completed Stage 9 note run was not found for the lecture")
+            if source["status"] != "COMPLETED":
+                raise ValueError("Stage 10 requires a COMPLETED Stage 9 note run")
+            expected = {
+                "canonical_pk": canonical_pk,
+                "claim_run_pk": claim_run_pk,
+                "grouping_run_pk": grouping_run_pk,
+            }
+            for field, value in expected.items():
+                if source[field] != value:
+                    raise ValueError(f"Stage 9 note run is pinned to a different {field}")
+            if source["canonical_sha256"].lower() != canonical_hash:
+                raise ValueError("Canonical SHA-256 differs from Stage 9 provenance")
+            if source["claim_snapshot_sha256"].lower() != claim_hash:
+                raise ValueError("Claim snapshot SHA-256 differs from Stage 9 provenance")
+            if source["grouping_artifact_sha256"].lower() != grouping_hash:
+                raise ValueError("Grouping artifact SHA-256 differs from Stage 9 provenance")
+            if not source["artifact_sha256"] or source["artifact_sha256"].lower() != note_hash:
+                raise ValueError("Structured note artifact SHA-256 differs from completed Stage 9 run")
+            if not source["preview_sha256"] or source["preview_sha256"].lower() != preview_hash:
+                raise ValueError("Note preview SHA-256 differs from completed Stage 9 run")
+
+            existing = conn.execute(
+                """
+                SELECT * FROM verification_runs
+                WHERE note_run_pk = ? AND contract_version = ?
+                  AND verifier_version = ? AND input_hash = ?
+                """,
+                (note_run_pk, contract, verifier, identity),
+            ).fetchone()
+            if existing is not None:
+                row = _row_to_verification_run(existing)
+                if (
+                    row.canonical_pk != canonical_pk
+                    or row.claim_run_pk != claim_run_pk
+                    or row.grouping_run_pk != grouping_run_pk
+                    or row.note_artifact_sha256 != note_hash
+                    or row.note_preview_sha256 != preview_hash
+                ):
+                    raise ValueError("Existing verification-run identity has inconsistent provenance")
+                return row, True
+
+            pk = new_pk("verification")
+            conn.execute(
+                """
+                INSERT INTO verification_runs(
+                    verification_run_pk, lecture_pk, canonical_pk, claim_run_pk,
+                    grouping_run_pk, note_run_pk, canonical_sha256,
+                    claim_snapshot_sha256, grouping_artifact_sha256,
+                    note_artifact_sha256, note_preview_sha256,
+                    contract_version, verifier_version, input_hash,
+                    provider, model, reasoning_effort, prompt_version,
+                    prompt_sha256, output_schema_sha256, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?)
+                """,
+                (
+                    pk, lecture_pk, canonical_pk, claim_run_pk, grouping_run_pk, note_run_pk,
+                    canonical_hash, claim_hash, grouping_hash, note_hash, preview_hash,
+                    contract, verifier, identity, provider, model, reasoning_effort,
+                    prompt_version, prompt_sha256, output_schema_sha256, now,
+                ),
+            )
+            created = conn.execute(
+                "SELECT * FROM verification_runs WHERE verification_run_pk = ?", (pk,)
+            ).fetchone()
+            assert created is not None
+            return _row_to_verification_run(created), False
+
+    def get_verification_run(self, verification_run_pk: str) -> VerificationRun | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM verification_runs WHERE verification_run_pk = ?",
+                (verification_run_pk,),
+            ).fetchone()
+            return None if row is None else _row_to_verification_run(row)
+        finally:
+            conn.close()
+
+    def _resolve_verification_target_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        run: sqlite3.Row,
+        target_type: str,
+        target_pk: str,
+        dimension: str,
+    ) -> str | None:
+        allowed = {
+            "CLAIM_GROUNDING": {"ATOMIC_CLAIM"},
+            "SUMMARY_GROUNDING": {"SUMMARY_UNIT"},
+            "TRANSLATION_ALIGNMENT": {"SUMMARY_PAIR"},
+            "RESOURCE_CONSISTENCY": {"ATOMIC_CLAIM", "SUMMARY_UNIT", "CONCEPT_SECTION"},
+            "AI_ENRICHMENT_VERIFICATION": {"AI_ENRICHMENT"},
+        }
+        if dimension not in allowed or target_type not in allowed[dimension]:
+            raise ValueError(f"{dimension} cannot target {target_type}")
+
+        if target_type == "ATOMIC_CLAIM":
+            row = conn.execute(
+                """
+                SELECT ac.claim_pk, s.section_pk
+                FROM atomic_claims ac
+                JOIN concept_group_memberships gm
+                  ON gm.claim_pk = ac.claim_pk AND gm.grouping_run_pk = ?
+                JOIN note_concept_sections s
+                  ON s.concept_pk = gm.concept_pk AND s.note_run_pk = ?
+                WHERE ac.claim_pk = ? AND ac.run_pk = ?
+                """,
+                (run["grouping_run_pk"], run["note_run_pk"], target_pk, run["claim_run_pk"]),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Atomic-claim verification target is outside the pinned note source")
+            return row["section_pk"]
+
+        if target_type == "SUMMARY_UNIT":
+            row = conn.execute(
+                """
+                SELECT u.section_pk, u.language
+                FROM note_summary_units u
+                WHERE u.summary_unit_pk = ? AND u.note_run_pk = ?
+                """,
+                (target_pk, run["note_run_pk"]),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Summary-unit verification target is outside the pinned note run")
+            if dimension == "SUMMARY_GROUNDING" and row["language"] != "EN":
+                raise ValueError("Stage 10.1 SUMMARY_GROUNDING targets the English unit of each bilingual pair")
+            return row["section_pk"]
+
+        if target_type == "SUMMARY_PAIR":
+            if "::" not in target_pk:
+                raise ValueError("SUMMARY_PAIR target_pk must be '<section_pk>::<pair_id>'")
+            section_pk, pair_id = target_pk.split("::", 1)
+            rows = conn.execute(
+                """
+                SELECT language FROM note_summary_units
+                WHERE note_run_pk = ? AND section_pk = ? AND pair_id = ?
+                ORDER BY language
+                """,
+                (run["note_run_pk"], section_pk, pair_id),
+            ).fetchall()
+            if [row["language"] for row in rows] != ["EN", "KO"]:
+                raise ValueError("SUMMARY_PAIR target must identify exactly one EN/KO pair in the note run")
+            return section_pk
+
+        if target_type == "AI_ENRICHMENT":
+            row = conn.execute(
+                """
+                SELECT section_pk FROM note_ai_enrichments
+                WHERE enrichment_pk = ? AND note_run_pk = ?
+                """,
+                (target_pk, run["note_run_pk"]),
+            ).fetchone()
+            if row is None:
+                raise ValueError("AI-enrichment verification target is outside the pinned note run")
+            return row["section_pk"]
+
+        if target_type == "CONCEPT_SECTION":
+            row = conn.execute(
+                "SELECT section_pk FROM note_concept_sections WHERE section_pk = ? AND note_run_pk = ?",
+                (target_pk, run["note_run_pk"]),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Section verification target is outside the pinned note run")
+            return row["section_pk"]
+        raise AssertionError(target_type)
+
+    def add_verification_result(
+        self,
+        *,
+        verification_run_pk: str,
+        target_type: str,
+        target_pk: str,
+        dimension: str,
+        verdict: str,
+        rationale: str,
+        verification_basis: str,
+    ) -> VerificationResult:
+        target = target_type.strip().upper()
+        dim = dimension.strip().upper()
+        decision = verdict.strip().upper()
+        basis = verification_basis.strip().upper()
+        text = rationale.strip()
+        if decision not in {"SUPPORTED", "PARTIALLY_SUPPORTED", "CONTRADICTED", "INSUFFICIENT_EVIDENCE"}:
+            raise ValueError(f"Unsupported verification verdict: {verdict}")
+        basis_by_dimension = {
+            "CLAIM_GROUNDING": "CANONICAL_TRANSCRIPT",
+            "SUMMARY_GROUNDING": "ATOMIC_CLAIMS",
+            "TRANSLATION_ALIGNMENT": "BILINGUAL_ALIGNMENT",
+            "RESOURCE_CONSISTENCY": "PRIMARY_RESOURCE",
+            "AI_ENRICHMENT_VERIFICATION": "INDEPENDENT_MODEL_CHECK",
+        }
+        if dim not in basis_by_dimension:
+            raise ValueError(f"Unsupported verification dimension: {dimension}")
+        if basis != basis_by_dimension[dim]:
+            raise ValueError(f"{dim} requires verification_basis={basis_by_dimension[dim]}")
+        if not target_pk.strip() or not text:
+            raise ValueError("Verification target_pk and rationale are required")
+        severity = (
+            "INFO"
+            if decision == "SUPPORTED"
+            or (dim == "RESOURCE_CONSISTENCY" and decision == "INSUFFICIENT_EVIDENCE")
+            else "BLOCKING"
+        )
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute(
+                "SELECT * FROM verification_runs WHERE verification_run_pk = ?",
+                (verification_run_pk,),
+            ).fetchone()
+            if run is None:
+                raise KeyError(f"Verification run not found: {verification_run_pk}")
+            if run["status"] != "PREPARED":
+                raise ValueError("Verification results may be added only while run is PREPARED")
+            section_pk = self._resolve_verification_target_conn(
+                conn,
+                run=run,
+                target_type=target,
+                target_pk=target_pk.strip(),
+                dimension=dim,
+            )
+            pk = new_pk("verificationresult")
+            conn.execute(
+                """
+                INSERT INTO verification_results(
+                    result_pk, verification_run_pk, section_pk, target_type,
+                    target_pk, dimension, verdict, severity,
+                    verification_basis, rationale, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pk, verification_run_pk, section_pk, target, target_pk.strip(), dim,
+                    decision, severity, basis, text, now,
+                ),
+            )
+            created = conn.execute(
+                "SELECT * FROM verification_results WHERE result_pk = ?", (pk,)
+            ).fetchone()
+            assert created is not None
+            return _row_to_verification_result(created)
+
+    def add_verification_evidence(
+        self,
+        *,
+        verification_run_pk: str,
+        result_pk: str,
+        evidence_role: str,
+        source_type: str,
+        claim_evidence_pk: str | None = None,
+        claim_pk: str | None = None,
+        summary_unit_pk: str | None = None,
+        enrichment_pk: str | None = None,
+        resource_pk: str | None = None,
+        version_pk: str | None = None,
+        block_pk: str | None = None,
+        source_sha256: str | None = None,
+        locator_json: str | None = None,
+    ) -> VerificationEvidence:
+        role = evidence_role.strip().upper()
+        source = source_type.strip().upper()
+        if role not in {"SUPPORTING", "CONFLICTING", "CONTEXT"}:
+            raise ValueError(f"Unsupported verification evidence role: {evidence_role}")
+        if source not in {"CANONICAL_TRANSCRIPT", "ATOMIC_CLAIM", "NOTE_SUMMARY_UNIT", "PRIMARY_RESOURCE_BLOCK", "AI_ENRICHMENT"}:
+            raise ValueError(f"Unsupported verification evidence source_type: {source_type}")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute(
+                "SELECT * FROM verification_runs WHERE verification_run_pk = ?",
+                (verification_run_pk,),
+            ).fetchone()
+            result = conn.execute(
+                "SELECT * FROM verification_results WHERE result_pk = ? AND verification_run_pk = ?",
+                (result_pk, verification_run_pk),
+            ).fetchone()
+            if run is None or result is None:
+                raise KeyError("Verification run or result was not found")
+            if run["status"] != "PREPARED":
+                raise ValueError("Verification evidence may be added only while run is PREPARED")
+
+            fields = {
+                "claim_evidence_pk": claim_evidence_pk,
+                "claim_pk": claim_pk,
+                "summary_unit_pk": summary_unit_pk,
+                "enrichment_pk": enrichment_pk,
+                "resource_pk": resource_pk,
+                "version_pk": version_pk,
+                "block_pk": block_pk,
+            }
+            required_field = {
+                "CANONICAL_TRANSCRIPT": "claim_evidence_pk",
+                "ATOMIC_CLAIM": "claim_pk",
+                "NOTE_SUMMARY_UNIT": "summary_unit_pk",
+                "AI_ENRICHMENT": "enrichment_pk",
+            }.get(source)
+            if required_field:
+                if not fields[required_field] or sum(value is not None for value in fields.values()) != 1:
+                    raise ValueError(f"{source} evidence requires only {required_field}")
+            elif source == "PRIMARY_RESOURCE_BLOCK":
+                if not resource_pk or not version_pk or not block_pk:
+                    raise ValueError("PRIMARY_RESOURCE_BLOCK evidence requires resource_pk/version_pk/block_pk")
+                if any(value is not None for key, value in fields.items() if key not in {"resource_pk", "version_pk", "block_pk"}):
+                    raise ValueError("PRIMARY_RESOURCE_BLOCK cannot mix non-resource evidence identifiers")
+
+            if source == "CANONICAL_TRANSCRIPT":
+                ev = conn.execute(
+                    """
+                    SELECT e.*, ac.run_pk AS claim_run_pk
+                    FROM claim_evidence_spans e
+                    JOIN atomic_claims ac ON ac.claim_pk = e.claim_pk
+                    WHERE e.evidence_pk = ?
+                    """,
+                    (claim_evidence_pk,),
+                ).fetchone()
+                if ev is None or ev["claim_run_pk"] != run["claim_run_pk"] or ev["source_type"] != "CANONICAL_TRANSCRIPT":
+                    raise ValueError("Canonical verification evidence is outside the pinned claim run")
+                if result["dimension"] == "CLAIM_GROUNDING" and ev["claim_pk"] != result["target_pk"]:
+                    raise ValueError("CLAIM_GROUNDING Canonical evidence must belong to the target atomic claim")
+            elif source == "ATOMIC_CLAIM":
+                claim = conn.execute(
+                    "SELECT run_pk FROM atomic_claims WHERE claim_pk = ?", (claim_pk,)
+                ).fetchone()
+                if claim is None or claim["run_pk"] != run["claim_run_pk"]:
+                    raise ValueError("Atomic-claim verification evidence is outside the pinned claim run")
+                if result["dimension"] == "SUMMARY_GROUNDING":
+                    linked = conn.execute(
+                        """
+                        SELECT 1 FROM note_summary_unit_claims
+                        WHERE note_run_pk = ? AND summary_unit_pk = ? AND claim_pk = ?
+                        """,
+                        (run["note_run_pk"], result["target_pk"], claim_pk),
+                    ).fetchone()
+                    if linked is None:
+                        raise ValueError("SUMMARY_GROUNDING evidence must be an actual supporting claim for the target unit")
+            elif source == "NOTE_SUMMARY_UNIT":
+                unit = conn.execute(
+                    "SELECT section_pk, pair_id FROM note_summary_units WHERE summary_unit_pk = ? AND note_run_pk = ?",
+                    (summary_unit_pk, run["note_run_pk"]),
+                ).fetchone()
+                if unit is None:
+                    raise ValueError("Summary-unit evidence is outside the pinned note run")
+                if result["dimension"] == "TRANSLATION_ALIGNMENT":
+                    expected = f"{unit['section_pk']}::{unit['pair_id']}"
+                    if expected != result["target_pk"]:
+                        raise ValueError("TRANSLATION_ALIGNMENT evidence must belong to the target EN/KO pair")
+            elif source == "AI_ENRICHMENT":
+                item = conn.execute(
+                    "SELECT note_run_pk FROM note_ai_enrichments WHERE enrichment_pk = ?",
+                    (enrichment_pk,),
+                ).fetchone()
+                if item is None or item["note_run_pk"] != run["note_run_pk"]:
+                    raise ValueError("AI-enrichment evidence is outside the pinned note run")
+                if result["dimension"] == "AI_ENRICHMENT_VERIFICATION" and enrichment_pk != result["target_pk"]:
+                    raise ValueError("AI verification evidence must identify the target enrichment")
+            elif source == "PRIMARY_RESOURCE_BLOCK":
+                block = conn.execute(
+                    """
+                    SELECT rb.resource_pk, rb.version_pk, rv.sha256
+                    FROM resource_blocks rb
+                    JOIN resource_versions rv ON rv.version_pk = rb.version_pk
+                    WHERE rb.block_pk = ? AND rb.resource_pk = ? AND rb.version_pk = ?
+                    """,
+                    (block_pk, resource_pk, version_pk),
+                ).fetchone()
+                if block is None:
+                    raise ValueError("PRIMARY resource block/version identifiers are inconsistent")
+                binding = conn.execute(
+                    """
+                    SELECT 1 FROM lecture_resource_bindings
+                    WHERE lecture_pk = ? AND resource_pk = ? AND version_pk = ? AND role = 'PRIMARY'
+                    """,
+                    (run["lecture_pk"], resource_pk, version_pk),
+                ).fetchone()
+                if binding is None:
+                    raise ValueError("Resource verification evidence must use an exact PRIMARY-bound version")
+                if source_sha256 is None:
+                    source_sha256 = block["sha256"]
+                elif source_sha256.lower() != block["sha256"].lower():
+                    raise ValueError("PRIMARY resource source_sha256 mismatch")
+
+            pk = new_pk("verificationevidence")
+            conn.execute(
+                """
+                INSERT INTO verification_evidence(
+                    evidence_pk, verification_run_pk, result_pk, evidence_role, source_type,
+                    claim_evidence_pk, claim_pk, summary_unit_pk, enrichment_pk,
+                    resource_pk, version_pk, block_pk, source_sha256, locator_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pk, verification_run_pk, result_pk, role, source,
+                    claim_evidence_pk, claim_pk, summary_unit_pk, enrichment_pk,
+                    resource_pk, version_pk, block_pk, source_sha256, locator_json, now,
+                ),
+            )
+            created = conn.execute(
+                "SELECT * FROM verification_evidence WHERE evidence_pk = ?", (pk,)
+            ).fetchone()
+            assert created is not None
+            return _row_to_verification_evidence(created)
+
+    def _validate_verification_run_conn(self, conn: sqlite3.Connection, verification_run_pk: str) -> dict[str, int]:
+        run = conn.execute(
+            "SELECT * FROM verification_runs WHERE verification_run_pk = ?", (verification_run_pk,)
+        ).fetchone()
+        if run is None:
+            raise KeyError(f"Verification run not found: {verification_run_pk}")
+
+        claims = conn.execute(
+            "SELECT claim_pk FROM atomic_claims WHERE run_pk = ? ORDER BY claim_pk",
+            (run["claim_run_pk"],),
+        ).fetchall()
+        en_units = conn.execute(
+            "SELECT summary_unit_pk FROM note_summary_units WHERE note_run_pk = ? AND language = 'EN' ORDER BY summary_unit_pk",
+            (run["note_run_pk"],),
+        ).fetchall()
+        pairs = conn.execute(
+            """
+            SELECT section_pk, pair_id, COUNT(*) AS n, GROUP_CONCAT(language, ',') AS langs
+            FROM note_summary_units WHERE note_run_pk = ?
+            GROUP BY section_pk, pair_id ORDER BY section_pk, pair_id
+            """,
+            (run["note_run_pk"],),
+        ).fetchall()
+        enrichments = conn.execute(
+            "SELECT enrichment_pk FROM note_ai_enrichments WHERE note_run_pk = ? ORDER BY enrichment_pk",
+            (run["note_run_pk"],),
+        ).fetchall()
+
+        expected = {
+            "CLAIM_GROUNDING": {row["claim_pk"] for row in claims},
+            "SUMMARY_GROUNDING": {row["summary_unit_pk"] for row in en_units},
+            "TRANSLATION_ALIGNMENT": {f"{row['section_pk']}::{row['pair_id']}" for row in pairs},
+            "AI_ENRICHMENT_VERIFICATION": {row["enrichment_pk"] for row in enrichments},
+        }
+        actual = {
+            dim: {
+                row["target_pk"]
+                for row in conn.execute(
+                    "SELECT target_pk FROM verification_results WHERE verification_run_pk = ? AND dimension = ?",
+                    (verification_run_pk, dim),
+                ).fetchall()
+            }
+            for dim in expected
+        }
+        for dim, targets in expected.items():
+            if actual[dim] != targets:
+                missing = sorted(targets - actual[dim])
+                extra = sorted(actual[dim] - targets)
+                raise ValueError(f"Incomplete {dim} verification coverage: missing={missing}, extra={extra}")
+
+        results = conn.execute(
+            "SELECT * FROM verification_results WHERE verification_run_pk = ? ORDER BY result_pk",
+            (verification_run_pk,),
+        ).fetchall()
+        evidence_count = 0
+        for result in results:
+            evidence = conn.execute(
+                "SELECT * FROM verification_evidence WHERE result_pk = ? ORDER BY evidence_pk",
+                (result["result_pk"],),
+            ).fetchall()
+            evidence_count += len(evidence)
+            source_types = {row["source_type"] for row in evidence}
+            if result["dimension"] == "CLAIM_GROUNDING":
+                actual_evidence = {
+                    row["claim_evidence_pk"] for row in evidence
+                    if row["source_type"] == "CANONICAL_TRANSCRIPT"
+                }
+                expected_evidence = {
+                    row["evidence_pk"]
+                    for row in conn.execute(
+                        """
+                        SELECT evidence_pk FROM claim_evidence_spans
+                        WHERE claim_pk = ? AND source_type = 'CANONICAL_TRANSCRIPT'
+                          AND evidence_role = 'CLAIM_SUPPORT'
+                        """,
+                        (result["target_pk"],),
+                    ).fetchall()
+                }
+                if not expected_evidence or actual_evidence != expected_evidence:
+                    raise ValueError("CLAIM_GROUNDING must reference the exact Canonical CLAIM_SUPPORT evidence set")
+            elif result["dimension"] == "SUMMARY_GROUNDING":
+                actual_claims = {
+                    row["claim_pk"] for row in evidence if row["source_type"] == "ATOMIC_CLAIM"
+                }
+                expected_claims = {
+                    row["claim_pk"]
+                    for row in conn.execute(
+                        "SELECT claim_pk FROM note_summary_unit_claims WHERE summary_unit_pk = ?",
+                        (result["target_pk"],),
+                    ).fetchall()
+                }
+                if not expected_claims or actual_claims != expected_claims:
+                    raise ValueError("SUMMARY_GROUNDING must reference the exact supporting atomic-claim set")
+            elif result["dimension"] == "TRANSLATION_ALIGNMENT":
+                section_pk, pair_id = result["target_pk"].split("::", 1)
+                actual_units = {
+                    row["summary_unit_pk"] for row in evidence
+                    if row["source_type"] == "NOTE_SUMMARY_UNIT"
+                }
+                expected_units = {
+                    row["summary_unit_pk"]
+                    for row in conn.execute(
+                        """
+                        SELECT summary_unit_pk FROM note_summary_units
+                        WHERE note_run_pk = ? AND section_pk = ? AND pair_id = ?
+                        """,
+                        (run["note_run_pk"], section_pk, pair_id),
+                    ).fetchall()
+                }
+                if len(expected_units) != 2 or actual_units != expected_units:
+                    raise ValueError("TRANSLATION_ALIGNMENT requires the exact EN/KO summary-unit pair")
+            elif result["dimension"] == "AI_ENRICHMENT_VERIFICATION":
+                actual_ai = {
+                    row["enrichment_pk"] for row in evidence
+                    if row["source_type"] == "AI_ENRICHMENT"
+                }
+                if actual_ai != {result["target_pk"]}:
+                    raise ValueError("AI_ENRICHMENT_VERIFICATION requires exactly the target AI enrichment")
+            elif result["dimension"] == "RESOURCE_CONSISTENCY":
+                if "PRIMARY_RESOURCE_BLOCK" not in source_types:
+                    raise ValueError("RESOURCE_CONSISTENCY requires exact PRIMARY resource-block evidence")
+                if not ({"ATOMIC_CLAIM", "NOTE_SUMMARY_UNIT"} & source_types):
+                    raise ValueError("RESOURCE_CONSISTENCY also requires a lecture-derived claim/summary evidence source")
+
+        return {
+            "claim_count": len(claims),
+            "summary_unit_count": len(en_units),
+            "summary_pair_count": len(pairs),
+            "ai_enrichment_count": len(enrichments),
+            "result_count": len(results),
+            "evidence_count": evidence_count,
+        }
+
+    def validate_verification_run(self, verification_run_pk: str) -> dict[str, int]:
+        conn = open_connection(self.db_path)
+        try:
+            return self._validate_verification_run_conn(conn, verification_run_pk)
+        finally:
+            conn.close()
+
+    def replace_publication_gates(self, *, verification_run_pk: str, gates) -> list[PublicationGate]:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute(
+                "SELECT * FROM verification_runs WHERE verification_run_pk = ?", (verification_run_pk,)
+            ).fetchone()
+            if run is None:
+                raise KeyError(f"Verification run not found: {verification_run_pk}")
+            if run["status"] != "PREPARED":
+                raise ValueError("Publication gates may be replaced only while verification run is PREPARED")
+            self._validate_verification_run_conn(conn, verification_run_pk)
+            old_gates = conn.execute(
+                "SELECT gate_pk FROM publication_gates WHERE verification_run_pk = ?", (verification_run_pk,)
+            ).fetchall()
+            for row in old_gates:
+                conn.execute("DELETE FROM publication_gate_blockers WHERE gate_pk = ?", (row["gate_pk"],))
+            conn.execute("DELETE FROM publication_gates WHERE verification_run_pk = ?", (verification_run_pk,))
+
+            created_pks = []
+            for candidate in gates:
+                target_type = str(candidate.target_type).strip().upper()
+                status = str(candidate.gate_status).strip().upper()
+                allowed = {
+                    "NOTE": {"READY", "HOLD", "READY_WITH_HELD_SECTIONS"},
+                    "CONCEPT_SECTION": {"READY", "HOLD"},
+                    "SUMMARY_UNIT": {"READY", "HOLD"},
+                    "AI_ENRICHMENT": {"READY", "OMIT"},
+                }
+                if target_type not in allowed or status not in allowed[target_type]:
+                    raise ValueError(f"Unsupported publication gate: {target_type}/{status}")
+                if target_type == "NOTE" and candidate.target_pk != run["note_run_pk"]:
+                    raise ValueError("NOTE gate must target the pinned note run")
+                if target_type == "CONCEPT_SECTION":
+                    exists = conn.execute(
+                        "SELECT 1 FROM note_concept_sections WHERE section_pk = ? AND note_run_pk = ?",
+                        (candidate.target_pk, run["note_run_pk"]),
+                    ).fetchone()
+                    if exists is None:
+                        raise ValueError("Section gate target is outside the pinned note run")
+                if target_type == "SUMMARY_UNIT":
+                    exists = conn.execute(
+                        "SELECT 1 FROM note_summary_units WHERE summary_unit_pk = ? AND note_run_pk = ?",
+                        (candidate.target_pk, run["note_run_pk"]),
+                    ).fetchone()
+                    if exists is None:
+                        raise ValueError("Summary-unit gate target is outside the pinned note run")
+                if target_type == "AI_ENRICHMENT":
+                    exists = conn.execute(
+                        "SELECT 1 FROM note_ai_enrichments WHERE enrichment_pk = ? AND note_run_pk = ?",
+                        (candidate.target_pk, run["note_run_pk"]),
+                    ).fetchone()
+                    if exists is None:
+                        raise ValueError("AI-enrichment gate target is outside the pinned note run")
+
+                blockers = tuple(dict.fromkeys(candidate.blocker_result_pks))
+                for result_pk in blockers:
+                    result = conn.execute(
+                        "SELECT verdict FROM verification_results WHERE result_pk = ? AND verification_run_pk = ?",
+                        (result_pk, verification_run_pk),
+                    ).fetchone()
+                    if result is None:
+                        raise ValueError("Gate blocker belongs to a different verification run")
+                    if result["verdict"] == "SUPPORTED":
+                        raise ValueError("SUPPORTED verification result cannot be a publication blocker")
+                if status in {"HOLD", "OMIT", "READY_WITH_HELD_SECTIONS"} and not blockers:
+                    raise ValueError(f"{status} gate requires at least one blocking verification result")
+                if status == "READY" and blockers:
+                    raise ValueError("READY gate cannot contain blocking verification results")
+
+                gate_pk = new_pk("publicationgate")
+                conn.execute(
+                    """
+                    INSERT INTO publication_gates(
+                        gate_pk, verification_run_pk, target_type, target_pk,
+                        gate_status, reason, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (gate_pk, verification_run_pk, target_type, candidate.target_pk, status, candidate.reason, now),
+                )
+                for result_pk in blockers:
+                    conn.execute(
+                        """
+                        INSERT INTO publication_gate_blockers(blocker_pk, gate_pk, result_pk, created_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (new_pk("gateblocker"), gate_pk, result_pk, now),
+                    )
+                created_pks.append(gate_pk)
+            rows = conn.execute(
+                "SELECT * FROM publication_gates WHERE verification_run_pk = ? ORDER BY target_type, target_pk",
+                (verification_run_pk,),
+            ).fetchall()
+            return [_row_to_publication_gate(row) for row in rows]
+
+    def finalize_verification_run(
+        self,
+        *,
+        verification_run_pk: str,
+        report_path: str | Path,
+        report_sha256: str,
+        preview_path: str | Path,
+        preview_sha256: str,
+        gate_path: str | Path,
+        gate_sha256: str,
+        model_run_pk: str | None = None,
+    ) -> VerificationRun:
+        paths = [str(Path(value).resolve()) for value in (report_path, preview_path, gate_path)]
+        hashes = []
+        for value, field in (
+            (report_sha256, "report_sha256"),
+            (preview_sha256, "preview_sha256"),
+            (gate_sha256, "gate_sha256"),
+        ):
+            normalized = value.strip().lower()
+            if len(normalized) != 64 or any(ch not in "0123456789abcdef" for ch in normalized):
+                raise ValueError(f"{field} must be SHA-256")
+            hashes.append(normalized)
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute(
+                "SELECT * FROM verification_runs WHERE verification_run_pk = ?", (verification_run_pk,)
+            ).fetchone()
+            if run is None:
+                raise KeyError(f"Verification run not found: {verification_run_pk}")
+            if run["status"] == "COMPLETED":
+                return _row_to_verification_run(run)
+            if run["status"] != "PREPARED":
+                raise ValueError(f"Cannot finalize verification run from {run['status']}")
+            self._validate_verification_run_conn(conn, verification_run_pk)
+            required = {
+                "NOTE": 1,
+                "CONCEPT_SECTION": conn.execute(
+                    "SELECT COUNT(*) AS n FROM note_concept_sections WHERE note_run_pk = ?", (run["note_run_pk"],)
+                ).fetchone()["n"],
+                "SUMMARY_UNIT": conn.execute(
+                    "SELECT COUNT(*) AS n FROM note_summary_units WHERE note_run_pk = ?", (run["note_run_pk"],)
+                ).fetchone()["n"],
+                "AI_ENRICHMENT": conn.execute(
+                    "SELECT COUNT(*) AS n FROM note_ai_enrichments WHERE note_run_pk = ?", (run["note_run_pk"],)
+                ).fetchone()["n"],
+            }
+            for target_type, count in required.items():
+                actual = conn.execute(
+                    "SELECT COUNT(*) AS n FROM publication_gates WHERE verification_run_pk = ? AND target_type = ?",
+                    (verification_run_pk, target_type),
+                ).fetchone()["n"]
+                if actual != count:
+                    raise ValueError(f"Publication gate coverage incomplete for {target_type}: expected={count}, actual={actual}")
+            if model_run_pk is not None:
+                model = conn.execute(
+                    "SELECT lecture_pk FROM model_runs WHERE model_run_pk = ?", (model_run_pk,)
+                ).fetchone()
+                if model is None:
+                    raise KeyError(f"Model run not found: {model_run_pk}")
+                if model["lecture_pk"] not in {None, run["lecture_pk"]}:
+                    raise ValueError("Model run belongs to a different lecture")
+            conn.execute(
+                """
+                UPDATE verification_runs
+                SET model_run_pk = ?, status = 'COMPLETED',
+                    report_path = ?, report_sha256 = ?, preview_path = ?, preview_sha256 = ?,
+                    gate_path = ?, gate_sha256 = ?, completed_at = ?
+                WHERE verification_run_pk = ?
+                """,
+                (
+                    model_run_pk, paths[0], hashes[0], paths[1], hashes[1],
+                    paths[2], hashes[2], now, verification_run_pk,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM verification_runs WHERE verification_run_pk = ?", (verification_run_pk,)
+            ).fetchone()
+            assert updated is not None
+            return _row_to_verification_run(updated)
+
+    def list_verification_results(self, verification_run_pk: str) -> list[VerificationResult]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM verification_results WHERE verification_run_pk = ? ORDER BY section_pk, dimension, target_pk",
+                (verification_run_pk,),
+            ).fetchall()
+            return [_row_to_verification_result(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_verification_evidence(self, verification_run_pk: str) -> list[VerificationEvidence]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM verification_evidence WHERE verification_run_pk = ? ORDER BY result_pk, evidence_pk",
+                (verification_run_pk,),
+            ).fetchall()
+            return [_row_to_verification_evidence(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_publication_gates(self, verification_run_pk: str) -> list[PublicationGate]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM publication_gates WHERE verification_run_pk = ? ORDER BY target_type, target_pk",
+                (verification_run_pk,),
+            ).fetchall()
+            return [_row_to_publication_gate(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_publication_gate_blockers(self, verification_run_pk: str) -> list[PublicationGateBlocker]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT b.* FROM publication_gate_blockers b
+                JOIN publication_gates g ON g.gate_pk = b.gate_pk
+                WHERE g.verification_run_pk = ? ORDER BY b.gate_pk, b.result_pk
+                """,
+                (verification_run_pk,),
+            ).fetchall()
+            return [_row_to_publication_gate_blocker(row) for row in rows]
+        finally:
+            conn.close()
+    # --- Stage 10.3 verification resolution ---------------------------------
+    def create_verification_resolution_run(
+        self, *, source_verification_run_pk: str, contract_version: str,
+        planner_version: str, input_hash: str,
+    ) -> tuple[VerificationResolutionRun, bool]:
+        contract = contract_version.strip(); planner = planner_version.strip(); identity = input_hash.strip().lower()
+        if not contract or not planner or len(identity) != 64:
+            raise ValueError("Resolution contract/planner/input_hash are required")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            source = conn.execute("SELECT * FROM verification_runs WHERE verification_run_pk = ?", (source_verification_run_pk,)).fetchone()
+            if source is None or source["status"] != "COMPLETED":
+                raise ValueError("Resolution planning requires a COMPLETED verification run")
+            existing = conn.execute(
+                "SELECT * FROM verification_resolution_runs WHERE source_verification_run_pk = ? AND contract_version = ? AND planner_version = ? AND input_hash = ?",
+                (source_verification_run_pk, contract, planner, identity),
+            ).fetchone()
+            if existing is not None:
+                return _row_to_verification_resolution_run(existing), True
+            pk = new_pk("resolutionrun")
+            conn.execute(
+                """INSERT INTO verification_resolution_runs(
+                    resolution_run_pk, lecture_pk, source_verification_run_pk, source_note_run_pk,
+                    contract_version, planner_version, input_hash, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PLANNED', ?)""",
+                (pk, source["lecture_pk"], source_verification_run_pk, source["note_run_pk"], contract, planner, identity, now),
+            )
+            row = conn.execute("SELECT * FROM verification_resolution_runs WHERE resolution_run_pk = ?", (pk,)).fetchone()
+            return _row_to_verification_resolution_run(row), False
+
+    def get_verification_resolution_run(self, resolution_run_pk: str) -> VerificationResolutionRun | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute("SELECT * FROM verification_resolution_runs WHERE resolution_run_pk = ?", (resolution_run_pk,)).fetchone()
+            return None if row is None else _row_to_verification_resolution_run(row)
+        finally:
+            conn.close()
+
+    def add_verification_resolution(
+        self, *, resolution_run_pk: str, result_pk: str, action: str,
+        requires_human: bool, rationale: str,
+    ) -> VerificationResolution:
+        allowed = {"REWRITE_SUMMARY_TO_EVIDENCE", "ADD_SUPPORTING_CLAIM", "REVISE_CLAIM_TO_EVIDENCE", "OMIT_AI_ENRICHMENT", "ACCEPT_RESOURCE_CONFLICT", "KEEP_HOLD"}
+        action = action.strip().upper(); text = rationale.strip()
+        if action not in allowed or not text:
+            raise ValueError("Unsupported resolution action or empty rationale")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute("SELECT * FROM verification_resolution_runs WHERE resolution_run_pk = ?", (resolution_run_pk,)).fetchone()
+            if run is None or run["status"] not in {"PLANNED", "IN_REVIEW"}:
+                raise ValueError("Resolution entries may be added only while run is PLANNED/IN_REVIEW")
+            result = conn.execute(
+                "SELECT * FROM verification_results WHERE result_pk = ? AND verification_run_pk = ?",
+                (result_pk, run["source_verification_run_pk"]),
+            ).fetchone()
+            if result is None or result["severity"] != "BLOCKING":
+                raise ValueError("Resolution must target a blocking result from the source verification run")
+            pk = new_pk("resolution")
+            conn.execute(
+                """INSERT INTO verification_resolutions(
+                    resolution_pk, resolution_run_pk, result_pk, section_pk, action, approval_state,
+                    requires_human, rationale, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'AUTO_PROPOSED', ?, ?, ?, ?)""",
+                (pk, resolution_run_pk, result_pk, result["section_pk"], action, int(bool(requires_human)), text, now, now),
+            )
+            conn.execute("UPDATE verification_resolution_runs SET status = 'IN_REVIEW' WHERE resolution_run_pk = ?", (resolution_run_pk,))
+            row = conn.execute("SELECT * FROM verification_resolutions WHERE resolution_pk = ?", (pk,)).fetchone()
+            return _row_to_verification_resolution(row)
+
+    def list_verification_resolutions(self, resolution_run_pk: str) -> list[VerificationResolution]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute("SELECT * FROM verification_resolutions WHERE resolution_run_pk = ? ORDER BY section_pk, result_pk", (resolution_run_pk,)).fetchall()
+            return [_row_to_verification_resolution(r) for r in rows]
+        finally:
+            conn.close()
+
+    def set_verification_resolution(
+        self, *, resolution_pk: str, action: str | None = None, approval_state: str | None = None,
+        replacement_text: str | None = None, replacement_text_ko: str | None = None,
+        replacement_supporting_claim_pks: list[str] | tuple[str, ...] | None = None,
+        omit_flag: bool | None = None, metadata_json: str = '{}',
+    ) -> VerificationResolution:
+        import json
+        allowed_actions = {"REWRITE_SUMMARY_TO_EVIDENCE", "ADD_SUPPORTING_CLAIM", "REVISE_CLAIM_TO_EVIDENCE", "OMIT_AI_ENRICHMENT", "ACCEPT_RESOURCE_CONFLICT", "KEEP_HOLD"}
+        allowed_states = {"HUMAN_APPROVED", "APPLIED", "REJECTED"}
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM verification_resolutions WHERE resolution_pk = ?", (resolution_pk,)).fetchone()
+            if row is None: raise KeyError(f"Resolution not found: {resolution_pk}")
+            run = conn.execute("SELECT * FROM verification_resolution_runs WHERE resolution_run_pk = ?", (row["resolution_run_pk"],)).fetchone()
+            if run["status"] == "COMPLETED": raise ValueError("Completed resolution run is immutable")
+            chosen_action = (action or row["action"]).strip().upper()
+            if chosen_action not in allowed_actions: raise ValueError("Unsupported resolution action")
+            state = (approval_state or "HUMAN_APPROVED").strip().upper()
+            if state not in allowed_states: raise ValueError("Unsupported approval state")
+            conn.execute("UPDATE verification_resolutions SET action = ?, approval_state = ?, updated_at = ? WHERE resolution_pk = ?", (chosen_action, state, now, resolution_pk))
+            if state != "REJECTED" and any(v is not None for v in (replacement_text, replacement_text_ko, replacement_supporting_claim_pks, omit_flag)):
+                claims_json = None if replacement_supporting_claim_pks is None else json.dumps(list(dict.fromkeys(replacement_supporting_claim_pks)), sort_keys=True)
+                target = conn.execute("SELECT target_type, target_pk FROM verification_results WHERE result_pk = ?", (row["result_pk"],)).fetchone()
+                conn.execute("DELETE FROM verification_resolution_overrides WHERE resolution_pk = ?", (resolution_pk,))
+                conn.execute(
+                    """INSERT INTO verification_resolution_overrides(
+                        override_pk, resolution_run_pk, resolution_pk, target_type, original_target_pk,
+                        replacement_text, replacement_text_ko, replacement_supporting_claims_json, omit_flag, metadata_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (new_pk("resolutionoverride"), row["resolution_run_pk"], resolution_pk, target["target_type"], target["target_pk"],
+                     replacement_text, replacement_text_ko, claims_json, int(bool(omit_flag)), metadata_json, now),
+                )
+            updated = conn.execute("SELECT * FROM verification_resolutions WHERE resolution_pk = ?", (resolution_pk,)).fetchone()
+            return _row_to_verification_resolution(updated)
+
+    def list_verification_resolution_overrides(self, resolution_run_pk: str) -> list[VerificationResolutionOverride]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute("SELECT * FROM verification_resolution_overrides WHERE resolution_run_pk = ? ORDER BY original_target_pk", (resolution_run_pk,)).fetchall()
+            return [_row_to_verification_resolution_override(r) for r in rows]
+        finally:
+            conn.close()
+
+    def set_verification_resolution_candidate(self, *, resolution_run_pk: str, resolved_note_run_pk: str) -> VerificationResolutionRun:
+        with transaction(self.db_path) as conn:
+            run = conn.execute("SELECT * FROM verification_resolution_runs WHERE resolution_run_pk = ?", (resolution_run_pk,)).fetchone()
+            if run is None: raise KeyError(f"Resolution run not found: {resolution_run_pk}")
+            if run["status"] == "COMPLETED": raise ValueError("Completed resolution run is immutable")
+            note = conn.execute("SELECT status, lecture_pk FROM note_generation_runs WHERE note_run_pk = ?", (resolved_note_run_pk,)).fetchone()
+            if note is None or note["status"] != "COMPLETED" or note["lecture_pk"] != run["lecture_pk"]:
+                raise ValueError("Resolved note run must be COMPLETED and belong to the same lecture")
+            conn.execute("UPDATE verification_resolution_runs SET resolved_note_run_pk = ?, status = 'READY_FOR_REVERIFY' WHERE resolution_run_pk = ?", (resolved_note_run_pk, resolution_run_pk))
+            row = conn.execute("SELECT * FROM verification_resolution_runs WHERE resolution_run_pk = ?", (resolution_run_pk,)).fetchone()
+            return _row_to_verification_resolution_run(row)
+
+    def finalize_verification_resolution_run(
+        self, *, resolution_run_pk: str, final_status: str, artifact_path: str | Path, artifact_sha256: str,
+        report_path: str | Path, report_sha256: str, targeted_verification_run_pk: str | None = None,
+    ) -> VerificationResolutionRun:
+        allowed = {"READY", "READY_WITH_WARNINGS", "READY_WITH_HELD_SECTIONS", "HOLD"}
+        if final_status not in allowed: raise ValueError("Unsupported final resolution status")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute("SELECT * FROM verification_resolution_runs WHERE resolution_run_pk = ?", (resolution_run_pk,)).fetchone()
+            if run is None: raise KeyError(f"Resolution run not found: {resolution_run_pk}")
+            if targeted_verification_run_pk is not None:
+                vr = conn.execute("SELECT status FROM verification_runs WHERE verification_run_pk = ?", (targeted_verification_run_pk,)).fetchone()
+                if vr is None or vr["status"] != "COMPLETED": raise ValueError("Targeted verification run must be COMPLETED")
+            conn.execute(
+                """UPDATE verification_resolution_runs SET status='COMPLETED', final_status=?, artifact_path=?, artifact_sha256=?,
+                   report_path=?, report_sha256=?, targeted_verification_run_pk=?, completed_at=? WHERE resolution_run_pk=?""",
+                (final_status, str(Path(artifact_path).resolve()), artifact_sha256, str(Path(report_path).resolve()), report_sha256, targeted_verification_run_pk, now, resolution_run_pk),
+            )
+            row = conn.execute("SELECT * FROM verification_resolution_runs WHERE resolution_run_pk = ?", (resolution_run_pk,)).fetchone()
+            return _row_to_verification_resolution_run(row)
 

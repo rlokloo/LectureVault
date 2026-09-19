@@ -1,7 +1,7 @@
 # LectureVault
 
 LectureVault is a local-first bilingual AI lecture knowledge management system.
-The current implementation baseline is **Stage 9.2 grounded multilingual bilingual-note synthesis / package version 0.15.1**.
+The current implementation baseline is **Stage 10.2.2 context-aware grounding & scope-safe resource verification / package version 0.16.3**.
 
 Implemented:
 
@@ -29,6 +29,10 @@ Implemented:
 - Stage 8.3.1: semantic concept-class hardening that separates claim role from concept class, permits mixed administrative mentions inside substantive concepts, and strengthens note-heading granularity against over-merge.
 - Stage 9.1: schema-v11 deterministic bilingual-note foundation with EN/KO paired summaries, complete claim coverage, multilingual source provenance, isolated Korean AI enrichment, and non-merged chunk-level audio evidence for draft previews.
 - Stage 9.2: concept-scoped grounded bilingual synthesis with English/Korean alignment over the same claims, Korean-source meaning preservation, academic-only Korean AI enrichment, deterministic coverage validation, per-concept cache/repair, and draft-only materialization.
+- Stage 10.1: schema-v12 independent-verification foundation with five verification dimensions, four verdicts, exact evidence mappings, selective section HOLD, AI-only OMIT degradation, and deterministic publication gates.
+- Stage 10.2: concept-scoped independent semantic verification over Canonical evidence, Stage 8 claims, Stage 9 EN/KO pairs, exact PRIMARY-bound resource blocks, and AI enrichments, with multilingual alignment checks, per-concept cache/repair, and deterministic publication gating.
+- Stage 10.2.1: semantic-policy hardening that structurally separates PRIMARY-resource silence/incompleteness from material qualification mismatch/conflict and permits conservative entailed paraphrases.
+- Stage 10.2.2: context-aware claim grounding using bounded Canonical neighboring context plus explicit speaker metadata, while preserving exact evidence spans; adds scope/taxonomy-safe PRIMARY resource classification.
 
 ## Runtime baseline
 
@@ -307,3 +311,33 @@ lecturevault generate-note \
 Provider responses are cached per concept under `data/notes/cache/`. API failures occur before note rows are persisted. After all concept outputs pass deterministic validation, LectureVault writes the Stage 9.1 note tables and materializes `structured_note.json` plus `note_preview.md` under `data/notes/drafts/`. The draft remains `DRAFT_ONLY` until Stage 10 verification.
 
 See `APPLY_STAGE92.md`, `STAGE92_AUDIT.md`, and `STAGE9_CONTRACT.md`.
+
+## Stage 10.1 — Independent Verification Foundation
+
+Stage 10.1 adds schema-v12 versioned verification runs, exact verification-evidence mappings, and deterministic publication gates over completed Stage 9 `DRAFT_ONLY` notes. It separates claim grounding, summary grounding, bilingual translation alignment, PRIMARY-resource consistency, and AI-enrichment verification. Non-supported lecture-derived results selectively hold affected sections; failed AI enrichment can be omitted without rewriting or blocking otherwise grounded lecture content. Semantic verification itself is deferred to Stage 10.2.
+
+
+## Stage 10.2.1 — Semantic Policy Hardening
+
+Stage 10.2.1 keeps schema v12 and the Stage 10.1/10.2 persistence model unchanged. It hardens verifier semantics in three places:
+
+- PRIMARY-resource comparison now emits one of `DIRECT_AGREEMENT`, `SILENT_OR_INCOMPLETE`, `MATERIAL_QUALIFICATION_MISMATCH`, or `DIRECT_CONFLICT`; LectureVault derives the verdict deterministically. Resource silence maps to `INSUFFICIENT_EVIDENCE` and does not block publication.
+- Summary grounding accepts faithful paraphrases and conservative logical/mathematical entailments that introduce no new actor, object, condition, quantity, modality, technical identity, causality, or scope.
+- Claim grounding remains strict to the exact Canonical excerpt: plausible speaker metadata or narrowed context not present in that excerpt cannot make a claim fully supported.
+
+The semantic contract/prompt/cache identities are versioned so existing Stage 10.2 completed runs and caches remain immutable and are not reused under the hardened policy.
+
+See `APPLY_STAGE1021.md`, `STAGE1021_AUDIT.md`, and `STAGE10_CONTRACT.md`.
+
+
+## Stage 10.2.2 — Context-Aware Grounding & Scope-Safe Resource Verification
+
+Stage 10.2.2 keeps schema v12. Exact Canonical CLAIM_SUPPORT excerpts remain immutable provenance, while the independent verifier additionally receives a bounded within-segment `verification_context` (default ±320 chars) for local coreference and explicit speaker role/label metadata already pinned on the atomic claim. These channels are labeled separately so transcript wording is not conflated with metadata. PRIMARY-resource verification also distinguishes `SCOPE_OR_TAXONOMY_DIFFERENCE` from direct conflict; the former maps to informational `INSUFFICIENT_EVIDENCE`, while same-scope qualification mismatches/conflicts remain blocking.
+
+## Stage 10.3 — Verification Resolution & Targeted Re-verification
+
+Stage 10.3 adds schema v13 and turns Stage 10 HOLD findings into explicit, auditable resolution decisions without mutating Stage 8 claims, Stage 9 drafts, or earlier verification runs. Supported actions are `REWRITE_SUMMARY_TO_EVIDENCE`, `ADD_SUPPORTING_CLAIM`, `REVISE_CLAIM_TO_EVIDENCE`, `OMIT_AI_ENRICHMENT`, `ACCEPT_RESOURCE_CONFLICT`, and `KEEP_HOLD`.
+
+A resolved candidate is materialized as a new Stage 9-compatible note revision. Only concepts whose effective claim/summary/support content changed are sent through the Stage 10.2.2 verifier again; unchanged concepts reuse their earlier verification results after deterministic note-ID remapping. `ACCEPT_RESOURCE_CONFLICT` is human-only and produces a final `READY_WITH_WARNINGS` state only when no unrelated blockers remain.
+
+See `APPLY_STAGE103.md`, `STAGE103_AUDIT.md`, and `STAGE10_CONTRACT.md`.

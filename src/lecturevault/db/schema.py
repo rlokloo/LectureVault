@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 13
 
 
 SCHEMA_SQL = """
@@ -734,6 +734,154 @@ CREATE TABLE IF NOT EXISTS note_ai_enrichments (
     UNIQUE(section_pk, position)
 );
 
+-- Stage 10.1 independent-verification foundation. Verification results are
+-- versioned and never mutate Stage 8 claims or Stage 9 draft content.
+CREATE TABLE IF NOT EXISTS verification_runs (
+    verification_run_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    canonical_pk TEXT NOT NULL REFERENCES golden_transcript_versions(golden_pk) ON DELETE RESTRICT,
+    claim_run_pk TEXT NOT NULL REFERENCES claim_extraction_runs(run_pk) ON DELETE RESTRICT,
+    grouping_run_pk TEXT NOT NULL REFERENCES concept_grouping_runs(grouping_run_pk) ON DELETE RESTRICT,
+    note_run_pk TEXT NOT NULL REFERENCES note_generation_runs(note_run_pk) ON DELETE RESTRICT,
+    canonical_sha256 TEXT NOT NULL,
+    claim_snapshot_sha256 TEXT NOT NULL,
+    grouping_artifact_sha256 TEXT NOT NULL,
+    note_artifact_sha256 TEXT NOT NULL,
+    note_preview_sha256 TEXT NOT NULL,
+    contract_version TEXT NOT NULL,
+    verifier_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
+    reasoning_effort TEXT,
+    prompt_version TEXT,
+    prompt_sha256 TEXT,
+    output_schema_sha256 TEXT,
+    model_run_pk TEXT REFERENCES model_runs(model_run_pk) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK (status IN ('PREPARED', 'COMPLETED', 'FAILED')),
+    report_path TEXT,
+    report_sha256 TEXT,
+    preview_path TEXT,
+    preview_sha256 TEXT,
+    gate_path TEXT,
+    gate_sha256 TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE(note_run_pk, contract_version, verifier_version, input_hash)
+);
+
+CREATE TABLE IF NOT EXISTS verification_results (
+    result_pk TEXT PRIMARY KEY,
+    verification_run_pk TEXT NOT NULL REFERENCES verification_runs(verification_run_pk) ON DELETE RESTRICT,
+    section_pk TEXT REFERENCES note_concept_sections(section_pk) ON DELETE RESTRICT,
+    target_type TEXT NOT NULL CHECK (target_type IN ('ATOMIC_CLAIM', 'SUMMARY_UNIT', 'SUMMARY_PAIR', 'AI_ENRICHMENT', 'CONCEPT_SECTION')),
+    target_pk TEXT NOT NULL,
+    dimension TEXT NOT NULL CHECK (dimension IN ('CLAIM_GROUNDING', 'SUMMARY_GROUNDING', 'TRANSLATION_ALIGNMENT', 'RESOURCE_CONSISTENCY', 'AI_ENRICHMENT_VERIFICATION')),
+    verdict TEXT NOT NULL CHECK (verdict IN ('SUPPORTED', 'PARTIALLY_SUPPORTED', 'CONTRADICTED', 'INSUFFICIENT_EVIDENCE')),
+    severity TEXT NOT NULL CHECK (severity IN ('INFO', 'BLOCKING')),
+    verification_basis TEXT NOT NULL CHECK (verification_basis IN ('CANONICAL_TRANSCRIPT', 'ATOMIC_CLAIMS', 'BILINGUAL_ALIGNMENT', 'PRIMARY_RESOURCE', 'INDEPENDENT_MODEL_CHECK')),
+    rationale TEXT NOT NULL CHECK (length(trim(rationale)) > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE(verification_run_pk, target_type, target_pk, dimension)
+);
+
+CREATE TABLE IF NOT EXISTS verification_evidence (
+    evidence_pk TEXT PRIMARY KEY,
+    verification_run_pk TEXT NOT NULL REFERENCES verification_runs(verification_run_pk) ON DELETE RESTRICT,
+    result_pk TEXT NOT NULL REFERENCES verification_results(result_pk) ON DELETE RESTRICT,
+    evidence_role TEXT NOT NULL CHECK (evidence_role IN ('SUPPORTING', 'CONFLICTING', 'CONTEXT')),
+    source_type TEXT NOT NULL CHECK (source_type IN ('CANONICAL_TRANSCRIPT', 'ATOMIC_CLAIM', 'NOTE_SUMMARY_UNIT', 'PRIMARY_RESOURCE_BLOCK', 'AI_ENRICHMENT')),
+    claim_evidence_pk TEXT REFERENCES claim_evidence_spans(evidence_pk) ON DELETE RESTRICT,
+    claim_pk TEXT REFERENCES atomic_claims(claim_pk) ON DELETE RESTRICT,
+    summary_unit_pk TEXT REFERENCES note_summary_units(summary_unit_pk) ON DELETE RESTRICT,
+    enrichment_pk TEXT REFERENCES note_ai_enrichments(enrichment_pk) ON DELETE RESTRICT,
+    resource_pk TEXT REFERENCES resources(resource_pk) ON DELETE RESTRICT,
+    version_pk TEXT REFERENCES resource_versions(version_pk) ON DELETE RESTRICT,
+    block_pk TEXT REFERENCES resource_blocks(block_pk) ON DELETE RESTRICT,
+    source_sha256 TEXT,
+    locator_json TEXT,
+    created_at TEXT NOT NULL,
+    CHECK (
+        (source_type = 'CANONICAL_TRANSCRIPT' AND claim_evidence_pk IS NOT NULL AND claim_pk IS NULL AND summary_unit_pk IS NULL AND enrichment_pk IS NULL AND resource_pk IS NULL AND version_pk IS NULL AND block_pk IS NULL) OR
+        (source_type = 'ATOMIC_CLAIM' AND claim_evidence_pk IS NULL AND claim_pk IS NOT NULL AND summary_unit_pk IS NULL AND enrichment_pk IS NULL AND resource_pk IS NULL AND version_pk IS NULL AND block_pk IS NULL) OR
+        (source_type = 'NOTE_SUMMARY_UNIT' AND claim_evidence_pk IS NULL AND claim_pk IS NULL AND summary_unit_pk IS NOT NULL AND enrichment_pk IS NULL AND resource_pk IS NULL AND version_pk IS NULL AND block_pk IS NULL) OR
+        (source_type = 'AI_ENRICHMENT' AND claim_evidence_pk IS NULL AND claim_pk IS NULL AND summary_unit_pk IS NULL AND enrichment_pk IS NOT NULL AND resource_pk IS NULL AND version_pk IS NULL AND block_pk IS NULL) OR
+        (source_type = 'PRIMARY_RESOURCE_BLOCK' AND claim_evidence_pk IS NULL AND claim_pk IS NULL AND summary_unit_pk IS NULL AND enrichment_pk IS NULL AND resource_pk IS NOT NULL AND version_pk IS NOT NULL AND block_pk IS NOT NULL)
+    ),
+    UNIQUE(result_pk, source_type, claim_evidence_pk, claim_pk, summary_unit_pk, enrichment_pk, block_pk)
+);
+
+CREATE TABLE IF NOT EXISTS publication_gates (
+    gate_pk TEXT PRIMARY KEY,
+    verification_run_pk TEXT NOT NULL REFERENCES verification_runs(verification_run_pk) ON DELETE RESTRICT,
+    target_type TEXT NOT NULL CHECK (target_type IN ('NOTE', 'CONCEPT_SECTION', 'SUMMARY_UNIT', 'AI_ENRICHMENT')),
+    target_pk TEXT NOT NULL,
+    gate_status TEXT NOT NULL CHECK (gate_status IN ('READY', 'HOLD', 'OMIT', 'READY_WITH_HELD_SECTIONS')),
+    reason TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(verification_run_pk, target_type, target_pk)
+);
+
+CREATE TABLE IF NOT EXISTS publication_gate_blockers (
+    blocker_pk TEXT PRIMARY KEY,
+    gate_pk TEXT NOT NULL REFERENCES publication_gates(gate_pk) ON DELETE CASCADE,
+    result_pk TEXT NOT NULL REFERENCES verification_results(result_pk) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL,
+    UNIQUE(gate_pk, result_pk)
+);
+
+-- Stage 10.3 immutable verification-resolution layer. Resolutions never mutate
+-- Stage 8 claims, Stage 9 draft rows, or prior Stage 10 verification runs.
+CREATE TABLE IF NOT EXISTS verification_resolution_runs (
+    resolution_run_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    source_verification_run_pk TEXT NOT NULL REFERENCES verification_runs(verification_run_pk) ON DELETE RESTRICT,
+    source_note_run_pk TEXT NOT NULL REFERENCES note_generation_runs(note_run_pk) ON DELETE RESTRICT,
+    contract_version TEXT NOT NULL,
+    planner_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PLANNED', 'IN_REVIEW', 'READY_FOR_REVERIFY', 'COMPLETED')),
+    final_status TEXT CHECK (final_status IN ('READY', 'READY_WITH_WARNINGS', 'READY_WITH_HELD_SECTIONS', 'HOLD')),
+    artifact_path TEXT,
+    artifact_sha256 TEXT,
+    report_path TEXT,
+    report_sha256 TEXT,
+    resolved_note_run_pk TEXT REFERENCES note_generation_runs(note_run_pk) ON DELETE RESTRICT,
+    targeted_verification_run_pk TEXT REFERENCES verification_runs(verification_run_pk) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE(source_verification_run_pk, contract_version, planner_version, input_hash)
+);
+
+CREATE TABLE IF NOT EXISTS verification_resolutions (
+    resolution_pk TEXT PRIMARY KEY,
+    resolution_run_pk TEXT NOT NULL REFERENCES verification_resolution_runs(resolution_run_pk) ON DELETE CASCADE,
+    result_pk TEXT NOT NULL REFERENCES verification_results(result_pk) ON DELETE RESTRICT,
+    section_pk TEXT NOT NULL REFERENCES note_concept_sections(section_pk) ON DELETE RESTRICT,
+    action TEXT NOT NULL CHECK (action IN ('REWRITE_SUMMARY_TO_EVIDENCE', 'ADD_SUPPORTING_CLAIM', 'REVISE_CLAIM_TO_EVIDENCE', 'OMIT_AI_ENRICHMENT', 'ACCEPT_RESOURCE_CONFLICT', 'KEEP_HOLD')),
+    approval_state TEXT NOT NULL CHECK (approval_state IN ('AUTO_PROPOSED', 'HUMAN_APPROVED', 'APPLIED', 'REJECTED')),
+    requires_human INTEGER NOT NULL CHECK (requires_human IN (0, 1)),
+    rationale TEXT NOT NULL CHECK (length(trim(rationale)) > 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(resolution_run_pk, result_pk)
+);
+
+CREATE TABLE IF NOT EXISTS verification_resolution_overrides (
+    override_pk TEXT PRIMARY KEY,
+    resolution_run_pk TEXT NOT NULL REFERENCES verification_resolution_runs(resolution_run_pk) ON DELETE CASCADE,
+    resolution_pk TEXT NOT NULL REFERENCES verification_resolutions(resolution_pk) ON DELETE CASCADE,
+    target_type TEXT NOT NULL CHECK (target_type IN ('ATOMIC_CLAIM', 'SUMMARY_UNIT', 'SUMMARY_PAIR', 'AI_ENRICHMENT', 'CONCEPT_SECTION')),
+    original_target_pk TEXT NOT NULL,
+    replacement_text TEXT,
+    replacement_text_ko TEXT,
+    replacement_supporting_claims_json TEXT,
+    omit_flag INTEGER NOT NULL DEFAULT 0 CHECK (omit_flag IN (0, 1)),
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    UNIQUE(resolution_pk)
+);
+
 CREATE TABLE IF NOT EXISTS evaluations (
     evaluation_pk TEXT PRIMARY KEY,
     lecture_pk TEXT REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
@@ -850,6 +998,23 @@ CREATE INDEX IF NOT EXISTS idx_note_claim_coverage_run
     ON note_claim_coverage(note_run_pk, claim_pk);
 CREATE INDEX IF NOT EXISTS idx_note_ai_enrichments_section
     ON note_ai_enrichments(section_pk, position);
+
+CREATE INDEX IF NOT EXISTS idx_verification_runs_note_created
+    ON verification_runs(note_run_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_verification_results_run_section
+    ON verification_results(verification_run_pk, section_pk, dimension);
+CREATE INDEX IF NOT EXISTS idx_verification_evidence_result
+    ON verification_evidence(result_pk, source_type);
+CREATE INDEX IF NOT EXISTS idx_publication_gates_run_target
+    ON publication_gates(verification_run_pk, target_type, gate_status);
+CREATE INDEX IF NOT EXISTS idx_publication_gate_blockers_gate
+    ON publication_gate_blockers(gate_pk, result_pk);
+CREATE INDEX IF NOT EXISTS idx_resolution_runs_source_created
+    ON verification_resolution_runs(source_verification_run_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_resolutions_run_section
+    ON verification_resolutions(resolution_run_pk, section_pk, approval_state);
+CREATE INDEX IF NOT EXISTS idx_resolution_overrides_run_target
+    ON verification_resolution_overrides(resolution_run_pk, target_type, original_target_pk);
 
 CREATE INDEX IF NOT EXISTS idx_claims_lecture_verification
     ON claims(lecture_pk, verification_status);
