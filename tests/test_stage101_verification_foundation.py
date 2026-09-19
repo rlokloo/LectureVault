@@ -234,10 +234,10 @@ def test_stage101_schema_v12_additive_migration_preserves_stage9_note_rows(tmp_p
     finally:
         conn.close()
     initialize_database(db)
-    assert SCHEMA_VERSION == 13
+    assert SCHEMA_VERSION == 15
     conn = sqlite3.connect(db)
     try:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "13"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "15"
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {
             "verification_runs",

@@ -163,7 +163,7 @@ def _resource(repo, course, lecture, tmp_path: Path, *, bind: bool = True):
 
 
 def test_stage80_schema_v9_is_additive_and_fixed_enums_exist(tmp_path: Path):
-    assert SCHEMA_VERSION == 13
+    assert SCHEMA_VERSION == 15
     assert CLAIM_TYPE_LECTURE == "LECTURE_CLAIM"
     assert CLAIM_CATEGORIES == {
         "DEFINITION", "EXPLANATION", "EXAMPLE", "PROCEDURE",
@@ -180,7 +180,7 @@ def test_stage80_schema_v9_is_additive_and_fixed_enums_exist(tmp_path: Path):
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     finally:
         conn.close()
-    assert version == "13"
+    assert version == "15"
     assert {"claims", "claim_evidence"}.issubset(tables)  # legacy preserved
     assert {
         "claim_extraction_runs", "atomic_claims", "claim_evidence_spans",
@@ -475,7 +475,7 @@ def test_stage80_reinitialize_additively_upgrades_v8_shape_and_preserves_legacy_
         }
     finally:
         conn.close()
-    assert version == "13"
+    assert version == "15"
     assert legacy == ("legacy-1", "legacy text")
     assert "claim_extraction_runs" in stage8_tables
     assert "atomic_claims" in stage8_tables

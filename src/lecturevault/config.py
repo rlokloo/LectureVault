@@ -236,6 +236,13 @@ class VerificationConfig:
 
 
 @dataclass(frozen=True)
+class ObsidianConfig:
+    enabled: bool = True
+    vault_path: Path | None = None
+    lecture_notes_dir: str = "LectureVault"
+
+
+@dataclass(frozen=True)
 class TranscriptionConfig:
     provider: str = "openai"
     model: str = "gpt-transcribe"
@@ -264,6 +271,7 @@ class AppConfig:
     concept_grouping: ConceptGroupingConfig = field(default_factory=ConceptGroupingConfig)
     note_synthesis: NoteSynthesisConfig = field(default_factory=NoteSynthesisConfig)
     verification: VerificationConfig = field(default_factory=VerificationConfig)
+    obsidian: ObsidianConfig = field(default_factory=ObsidianConfig)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
 
 
@@ -321,6 +329,7 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
     concept_grouping_raw = raw.get("concept_grouping", {})
     note_synthesis_raw = raw.get("note_synthesis", {})
     verification_raw = raw.get("verification", {})
+    obsidian_raw = raw.get("obsidian", {})
     transcription_raw = raw.get("transcription", {})
 
     # app.yaml is expected under <project_root>/config/app.yaml.
@@ -529,6 +538,11 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             input_price_per_million_usd=float(verification_raw.get("input_price_per_million_usd", 2.0)),
             output_price_per_million_usd=float(verification_raw.get("output_price_per_million_usd", 12.0)),
             pricing_version=str(verification_raw.get("pricing_version", "2026-09-18")),
+        ),
+        obsidian=ObsidianConfig(
+            enabled=bool(obsidian_raw.get("enabled", True)),
+            vault_path=_resolve(project_root, str(obsidian_raw.get("vault_path", "data/obsidian_vault"))),
+            lecture_notes_dir=str(obsidian_raw.get("lecture_notes_dir", "LectureVault")),
         ),
         transcription=TranscriptionConfig(
             provider=str(transcription_raw.get("provider", "openai")),

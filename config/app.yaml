@@ -12,6 +12,11 @@ logging:
   level: INFO
   file_name: lecturevault.log
 
+obsidian:
+  enabled: true
+  vault_path: data/obsidian_vault
+  lecture_notes_dir: LectureVault
+
 
 audio_processing:
   quality_window_ms: 100

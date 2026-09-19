@@ -1,7 +1,7 @@
 # LectureVault
 
 LectureVault is a local-first bilingual AI lecture knowledge management system.
-The current implementation baseline is **Stage 10.2.2 context-aware grounding & scope-safe resource verification / package version 0.16.3**.
+The current implementation baseline is **Stage 11.1 target-scoped Obsidian publication versioning / package version 0.18.1**.
 
 Implemented:
 
@@ -33,6 +33,9 @@ Implemented:
 - Stage 10.2: concept-scoped independent semantic verification over Canonical evidence, Stage 8 claims, Stage 9 EN/KO pairs, exact PRIMARY-bound resource blocks, and AI enrichments, with multilingual alignment checks, per-concept cache/repair, and deterministic publication gating.
 - Stage 10.2.1: semantic-policy hardening that structurally separates PRIMARY-resource silence/incompleteness from material qualification mismatch/conflict and permits conservative entailed paraphrases.
 - Stage 10.2.2: context-aware claim grounding using bounded Canonical neighboring context plus explicit speaker metadata, while preserving exact evidence spans; adds scope/taxonomy-safe PRIMARY resource classification.
+- Stage 10.3: immutable verification-resolution planning, resolved note revisions, targeted concept re-verification, source-result reuse provenance, and final READY/HOLD/warning resolution status.
+- Stage 11: verified/resolved Obsidian Markdown publication with HOLD filtering, AI-omission propagation, frontmatter provenance, chunk-level audio evidence, atomic no-overwrite writes, reuse, and user-edit protection.
+- Stage 11.1: target-scoped publication versioning so each `(vault_path, lecture_notes_dir)` has an independent v001/v002 namespace while historical publication rows remain immutable.
 
 ## Runtime baseline
 
@@ -341,3 +344,14 @@ Stage 10.3 adds schema v13 and turns Stage 10 HOLD findings into explicit, audit
 A resolved candidate is materialized as a new Stage 9-compatible note revision. Only concepts whose effective claim/summary/support content changed are sent through the Stage 10.2.2 verifier again; unchanged concepts reuse their earlier verification results after deterministic note-ID remapping. `ACCEPT_RESOURCE_CONFLICT` is human-only and produces a final `READY_WITH_WARNINGS` state only when no unrelated blockers remain.
 
 See `APPLY_STAGE103.md`, `STAGE103_AUDIT.md`, and `STAGE10_CONTRACT.md`.
+
+## Stage 11 — Obsidian Publication
+
+Stage 11 publishes completed Stage 10.3 resolved notes as version-safe Obsidian Markdown. Held sections are excluded from the verified body and listed separately under `Held for Review`; AI enrichments omitted by Stage 10 are not rendered. Publication is SHA-tracked: identical intact outputs are reused without a write, while user-edited files are never overwritten and force a new `__vNNN.md` version.
+
+```bash
+lecturevault publish-note \
+  --lecture-id TSDA-2026F-20260910-L01 \
+  --resolution-run-pk <resolution_run_pk> \
+  --vault-path "/path/to/ObsidianVault"
+```

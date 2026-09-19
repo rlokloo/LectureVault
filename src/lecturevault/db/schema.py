@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 15
 
 
 SCHEMA_SQL = """
@@ -882,6 +882,39 @@ CREATE TABLE IF NOT EXISTS verification_resolution_overrides (
     UNIQUE(resolution_pk)
 );
 
+CREATE TABLE IF NOT EXISTS note_publication_runs (
+    publication_run_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    resolution_run_pk TEXT NOT NULL REFERENCES verification_resolution_runs(resolution_run_pk) ON DELETE RESTRICT,
+    resolved_note_run_pk TEXT NOT NULL REFERENCES note_generation_runs(note_run_pk) ON DELETE RESTRICT,
+    verification_run_pk TEXT NOT NULL REFERENCES verification_runs(verification_run_pk) ON DELETE RESTRICT,
+    contract_version TEXT NOT NULL,
+    renderer_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    vault_path TEXT NOT NULL,
+    lecture_notes_dir TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PREPARED', 'COMPLETED')),
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE(resolution_run_pk, contract_version, renderer_version, input_hash)
+);
+
+CREATE TABLE IF NOT EXISTS published_notes (
+    published_note_pk TEXT PRIMARY KEY,
+    publication_run_pk TEXT NOT NULL REFERENCES note_publication_runs(publication_run_pk) ON DELETE RESTRICT,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    version_number INTEGER NOT NULL CHECK (version_number > 0),
+    output_path TEXT NOT NULL UNIQUE,
+    content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64),
+    source_input_hash TEXT NOT NULL CHECK (length(source_input_hash) = 64),
+    publication_status TEXT NOT NULL CHECK (publication_status IN ('READY', 'READY_WITH_WARNINGS', 'READY_WITH_HELD_SECTIONS')),
+    held_section_count INTEGER NOT NULL CHECK (held_section_count >= 0),
+    warning_count INTEGER NOT NULL CHECK (warning_count >= 0),
+    -- Version numbers are scoped by publication target (vault_path + lecture_notes_dir)
+    -- in repository logic. output_path remains globally unique and immutable.
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS evaluations (
     evaluation_pk TEXT PRIMARY KEY,
     lecture_pk TEXT REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
@@ -1015,16 +1048,86 @@ CREATE INDEX IF NOT EXISTS idx_resolutions_run_section
     ON verification_resolutions(resolution_run_pk, section_pk, approval_state);
 CREATE INDEX IF NOT EXISTS idx_resolution_overrides_run_target
     ON verification_resolution_overrides(resolution_run_pk, target_type, original_target_pk);
+CREATE INDEX IF NOT EXISTS idx_publication_runs_lecture_created
+    ON note_publication_runs(lecture_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_published_notes_lecture_version
+    ON published_notes(lecture_pk, version_number);
 
 CREATE INDEX IF NOT EXISTS idx_claims_lecture_verification
     ON claims(lecture_pk, verification_status);
 """
 
 
+def _published_notes_has_legacy_global_version_unique(conn) -> bool:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='published_notes'"
+    ).fetchone()
+    if row is None or not row[0]:
+        return False
+    compact = "".join(str(row[0]).upper().split())
+    return "UNIQUE(LECTURE_PK,VERSION_NUMBER)" in compact
+
+
+def _migrate_published_notes_target_scoped_versions(conn) -> None:
+    """Remove the legacy lecture-global version uniqueness without losing history.
+
+    Stage 11.1 scopes human-facing publication versions by target
+    (vault_path + lecture_notes_dir). SQLite cannot drop an inline UNIQUE
+    constraint in place, so the v14 table is rebuilt transactionally.
+    """
+    if not _published_notes_has_legacy_global_version_unique(conn):
+        return
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE published_notes_v15_new (
+                published_note_pk TEXT PRIMARY KEY,
+                publication_run_pk TEXT NOT NULL REFERENCES note_publication_runs(publication_run_pk) ON DELETE RESTRICT,
+                lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+                version_number INTEGER NOT NULL CHECK (version_number > 0),
+                output_path TEXT NOT NULL UNIQUE,
+                content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64),
+                source_input_hash TEXT NOT NULL CHECK (length(source_input_hash) = 64),
+                publication_status TEXT NOT NULL CHECK (publication_status IN ('READY', 'READY_WITH_WARNINGS', 'READY_WITH_HELD_SECTIONS')),
+                held_section_count INTEGER NOT NULL CHECK (held_section_count >= 0),
+                warning_count INTEGER NOT NULL CHECK (warning_count >= 0),
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO published_notes_v15_new(
+                published_note_pk, publication_run_pk, lecture_pk, version_number, output_path,
+                content_sha256, source_input_hash, publication_status, held_section_count,
+                warning_count, created_at
+            )
+            SELECT
+                published_note_pk, publication_run_pk, lecture_pk, version_number, output_path,
+                content_sha256, source_input_hash, publication_status, held_section_count,
+                warning_count, created_at
+            FROM published_notes
+            """
+        )
+        conn.execute("DROP TABLE published_notes")
+        conn.execute("ALTER TABLE published_notes_v15_new RENAME TO published_notes")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_published_notes_lecture_version "
+            "ON published_notes(lecture_pk, version_number)"
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def initialize_database(db_path: str | Path) -> None:
     conn = open_connection(db_path)
     try:
         conn.executescript(SCHEMA_SQL)
+        _migrate_published_notes_target_scoped_versions(conn)
         conn.execute(
             "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",

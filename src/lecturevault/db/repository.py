@@ -68,6 +68,8 @@ from .models import (
     VerificationResolutionRun,
     VerificationResolution,
     VerificationResolutionOverride,
+    NotePublicationRun,
+    PublishedNote,
 )
 
 
@@ -237,6 +239,14 @@ def _row_to_verification_resolution(row: sqlite3.Row) -> VerificationResolution:
 
 def _row_to_verification_resolution_override(row: sqlite3.Row) -> VerificationResolutionOverride:
     return VerificationResolutionOverride(**dict(row))
+
+
+def _row_to_note_publication_run(row: sqlite3.Row) -> NotePublicationRun:
+    return NotePublicationRun(**dict(row))
+
+
+def _row_to_published_note(row: sqlite3.Row) -> PublishedNote:
+    return PublishedNote(**dict(row))
 
 def _row_to_lexicon_build(row: sqlite3.Row) -> CourseLexiconBuild:
     return CourseLexiconBuild(**dict(row))
@@ -5410,3 +5420,116 @@ class LectureVaultRepository:
             row = conn.execute("SELECT * FROM verification_resolution_runs WHERE resolution_run_pk = ?", (resolution_run_pk,)).fetchone()
             return _row_to_verification_resolution_run(row)
 
+
+
+    # --- Stage 11 Obsidian publication -------------------------------------
+    def create_note_publication_run(
+        self, *, lecture_pk: str, resolution_run_pk: str, resolved_note_run_pk: str,
+        verification_run_pk: str, contract_version: str, renderer_version: str,
+        input_hash: str, vault_path: str | Path, lecture_notes_dir: str,
+    ) -> tuple[NotePublicationRun, bool]:
+        identity = input_hash.strip().lower()
+        if len(identity) != 64:
+            raise ValueError("Publication input_hash must be SHA-256")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            rr = conn.execute("SELECT * FROM verification_resolution_runs WHERE resolution_run_pk = ?", (resolution_run_pk,)).fetchone()
+            if rr is None or rr["status"] != "COMPLETED" or rr["lecture_pk"] != lecture_pk:
+                raise ValueError("Publication requires a COMPLETED resolution run for the lecture")
+            if rr["resolved_note_run_pk"] != resolved_note_run_pk or rr["targeted_verification_run_pk"] != verification_run_pk:
+                raise ValueError("Publication source does not match final resolution provenance")
+            existing = conn.execute(
+                "SELECT * FROM note_publication_runs WHERE resolution_run_pk=? AND contract_version=? AND renderer_version=? AND input_hash=?",
+                (resolution_run_pk, contract_version, renderer_version, identity),
+            ).fetchone()
+            if existing is not None:
+                return _row_to_note_publication_run(existing), True
+            pk = new_pk("publicationrun")
+            conn.execute(
+                """INSERT INTO note_publication_runs(
+                    publication_run_pk, lecture_pk, resolution_run_pk, resolved_note_run_pk, verification_run_pk,
+                    contract_version, renderer_version, input_hash, vault_path, lecture_notes_dir, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?)""",
+                (pk, lecture_pk, resolution_run_pk, resolved_note_run_pk, verification_run_pk, contract_version,
+                 renderer_version, identity, str(Path(vault_path).resolve()), lecture_notes_dir, now),
+            )
+            row = conn.execute("SELECT * FROM note_publication_runs WHERE publication_run_pk=?", (pk,)).fetchone()
+            return _row_to_note_publication_run(row), False
+
+    def get_note_publication_run(self, publication_run_pk: str) -> NotePublicationRun | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute("SELECT * FROM note_publication_runs WHERE publication_run_pk=?", (publication_run_pk,)).fetchone()
+            return None if row is None else _row_to_note_publication_run(row)
+        finally:
+            conn.close()
+
+    def list_published_notes(self, lecture_pk: str) -> list[PublishedNote]:
+        conn = open_connection(self.db_path)
+        try:
+            rows = conn.execute("SELECT * FROM published_notes WHERE lecture_pk=? ORDER BY version_number", (lecture_pk,)).fetchall()
+            return [_row_to_published_note(r) for r in rows]
+        finally:
+            conn.close()
+
+    def next_published_note_version(
+        self,
+        lecture_pk: str,
+        *,
+        vault_path: str | Path,
+        lecture_notes_dir: str,
+    ) -> int:
+        target_vault = str(Path(vault_path).expanduser().resolve())
+        target_dir = lecture_notes_dir.strip().strip("/\\") or "LectureVault"
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                """
+                SELECT COALESCE(MAX(p.version_number), 0) + 1
+                FROM published_notes p
+                JOIN note_publication_runs r
+                  ON r.publication_run_pk = p.publication_run_pk
+                WHERE p.lecture_pk = ?
+                  AND r.vault_path = ?
+                  AND r.lecture_notes_dir = ?
+                """,
+                (lecture_pk, target_vault, target_dir),
+            ).fetchone()
+            return int(row[0])
+        finally:
+            conn.close()
+
+    def add_published_note(
+        self, *, publication_run_pk: str, lecture_pk: str, version_number: int, output_path: str | Path,
+        content_sha256: str, source_input_hash: str, publication_status: str,
+        held_section_count: int, warning_count: int,
+    ) -> PublishedNote:
+        now = utc_now_iso()
+        allowed = {"READY", "READY_WITH_WARNINGS", "READY_WITH_HELD_SECTIONS"}
+        if publication_status not in allowed:
+            raise ValueError("Unsupported publication status")
+        with transaction(self.db_path) as conn:
+            run = conn.execute("SELECT * FROM note_publication_runs WHERE publication_run_pk=?", (publication_run_pk,)).fetchone()
+            if run is None or run["lecture_pk"] != lecture_pk:
+                raise ValueError("Publication run missing or lecture mismatch")
+            pk = new_pk("publishednote")
+            conn.execute(
+                """INSERT INTO published_notes(
+                    published_note_pk, publication_run_pk, lecture_pk, version_number, output_path, content_sha256,
+                    source_input_hash, publication_status, held_section_count, warning_count, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (pk, publication_run_pk, lecture_pk, int(version_number), str(Path(output_path).resolve()),
+                 content_sha256.lower(), source_input_hash.lower(), publication_status, int(held_section_count), int(warning_count), now),
+            )
+            row = conn.execute("SELECT * FROM published_notes WHERE published_note_pk=?", (pk,)).fetchone()
+            return _row_to_published_note(row)
+
+    def finalize_note_publication_run(self, publication_run_pk: str) -> NotePublicationRun:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            run = conn.execute("SELECT * FROM note_publication_runs WHERE publication_run_pk=?", (publication_run_pk,)).fetchone()
+            if run is None:
+                raise KeyError(f"Publication run not found: {publication_run_pk}")
+            conn.execute("UPDATE note_publication_runs SET status='COMPLETED', completed_at=COALESCE(completed_at, ?) WHERE publication_run_pk=?", (now, publication_run_pk))
+            row = conn.execute("SELECT * FROM note_publication_runs WHERE publication_run_pk=?", (publication_run_pk,)).fetchone()
+            return _row_to_note_publication_run(row)

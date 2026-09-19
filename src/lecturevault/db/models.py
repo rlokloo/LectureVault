@@ -768,3 +768,35 @@ class VerificationResolutionOverride:
     metadata_json: str
     created_at: str
 
+
+
+@dataclass(frozen=True)
+class NotePublicationRun:
+    publication_run_pk: str
+    lecture_pk: str
+    resolution_run_pk: str
+    resolved_note_run_pk: str
+    verification_run_pk: str
+    contract_version: str
+    renderer_version: str
+    input_hash: str
+    vault_path: str
+    lecture_notes_dir: str
+    status: str
+    created_at: str
+    completed_at: str | None
+
+
+@dataclass(frozen=True)
+class PublishedNote:
+    published_note_pk: str
+    publication_run_pk: str
+    lecture_pk: str
+    version_number: int
+    output_path: str
+    content_sha256: str
+    source_input_hash: str
+    publication_status: str
+    held_section_count: int
+    warning_count: int
+    created_at: str

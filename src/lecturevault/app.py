@@ -41,6 +41,7 @@ from lecturevault.verification.resolution import (
     VerificationResolutionPlanner,
     TargetedResolutionReverifier,
 )
+from lecturevault.publication.obsidian import ObsidianPublisher
 from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
 from lecturevault.recorder.markers import MarkerType
@@ -1524,6 +1525,33 @@ def cmd_reverify_resolution(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_publish_note(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    if not app_config.obsidian.enabled and not args.vault_path:
+        raise ValueError("Obsidian publishing is disabled in config; provide --vault-path or enable obsidian")
+    vault_path = Path(args.vault_path).expanduser() if args.vault_path else app_config.obsidian.vault_path
+    if vault_path is None:
+        raise ValueError("Obsidian vault path is not configured")
+    lecture_notes_dir = args.lecture_notes_dir or app_config.obsidian.lecture_notes_dir
+    report = ObsidianPublisher(
+        repository=repo,
+        vault_path=vault_path,
+        lecture_notes_dir=lecture_notes_dir,
+    ).publish(lecture_id=args.lecture_id, resolution_run_pk=args.resolution_run_pk)
+    print(f"publication_run_pk={report.publication_run_pk}")
+    print(f"published_note_pk={report.published_note_pk}")
+    print(f"lecture_id={report.lecture_id}")
+    print(f"version_number={report.version_number}")
+    print(f"publication_status={report.publication_status}")
+    print(f"held_section_count={report.held_section_count}")
+    print(f"warning_count={report.warning_count}")
+    print(f"reused={str(report.reused).lower()}")
+    print(f"wrote_file={str(report.wrote_file).lower()}")
+    print(f"output_path={report.output_path}")
+    print(f"content_sha256={report.content_sha256}")
+    return 0
+
+
 def cmd_list_canonical_transcripts(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -2302,6 +2330,16 @@ def build_parser() -> argparse.ArgumentParser:
     reverify_resolution.add_argument("--lecture-id", required=True)
     reverify_resolution.add_argument("--resolution-run-pk", required=True)
     reverify_resolution.set_defaults(func=cmd_reverify_resolution)
+
+    publish_note = sub.add_parser(
+        "publish-note",
+        help="Publish a completed Stage 10.3 resolved note to a version-safe Obsidian Markdown file",
+    )
+    publish_note.add_argument("--lecture-id", required=True)
+    publish_note.add_argument("--resolution-run-pk", required=True)
+    publish_note.add_argument("--vault-path", help="Override obsidian.vault_path for this publication")
+    publish_note.add_argument("--lecture-notes-dir", help="Override the configured LectureVault notes directory")
+    publish_note.set_defaults(func=cmd_publish_note)
 
     list_canonical = sub.add_parser(
         "list-canonical-transcripts",
