@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 17
 
 
 SCHEMA_SQL = """
@@ -915,6 +915,129 @@ CREATE TABLE IF NOT EXISTS published_notes (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS concept_graph_runs (
+    graph_run_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    resolution_run_pk TEXT NOT NULL REFERENCES verification_resolution_runs(resolution_run_pk) ON DELETE RESTRICT,
+    resolved_note_run_pk TEXT NOT NULL REFERENCES note_generation_runs(note_run_pk) ON DELETE RESTRICT,
+    verification_run_pk TEXT NOT NULL REFERENCES verification_runs(verification_run_pk) ON DELETE RESTRICT,
+    contract_version TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL CHECK (length(input_hash) = 64),
+    provider TEXT,
+    model TEXT,
+    reasoning_effort TEXT,
+    prompt_version TEXT,
+    prompt_sha256 TEXT,
+    output_schema_sha256 TEXT,
+    status TEXT NOT NULL CHECK (status IN ('PREPARED', 'COMPLETED')),
+    artifact_path TEXT,
+    artifact_sha256 TEXT,
+    report_path TEXT,
+    report_sha256 TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE(resolution_run_pk, contract_version, extractor_version, input_hash)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_concepts (
+    knowledge_concept_pk TEXT PRIMARY KEY,
+    canonical_name_en TEXT NOT NULL CHECK (length(trim(canonical_name_en)) > 0),
+    canonical_name_ko TEXT NOT NULL CHECK (length(trim(canonical_name_ko)) > 0),
+    normalized_name TEXT NOT NULL CHECK (length(trim(normalized_name)) > 0),
+    concept_kind TEXT NOT NULL CHECK (concept_kind IN ('ACADEMIC')),
+    note_slug TEXT NOT NULL UNIQUE CHECK (length(trim(note_slug)) > 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(normalized_name, concept_kind)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_concept_aliases (
+    alias_pk TEXT PRIMARY KEY,
+    knowledge_concept_pk TEXT NOT NULL REFERENCES knowledge_concepts(knowledge_concept_pk) ON DELETE CASCADE,
+    alias_text TEXT NOT NULL CHECK (length(trim(alias_text)) > 0),
+    normalized_alias TEXT NOT NULL CHECK (length(trim(normalized_alias)) > 0),
+    language TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(knowledge_concept_pk, normalized_alias)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_concept_mentions (
+    mention_pk TEXT PRIMARY KEY,
+    graph_run_pk TEXT NOT NULL REFERENCES concept_graph_runs(graph_run_pk) ON DELETE CASCADE,
+    knowledge_concept_pk TEXT NOT NULL REFERENCES knowledge_concepts(knowledge_concept_pk) ON DELETE RESTRICT,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    concept_pk TEXT NOT NULL REFERENCES concept_groups(concept_pk) ON DELETE RESTRICT,
+    section_pk TEXT NOT NULL REFERENCES note_concept_sections(section_pk) ON DELETE RESTRICT,
+    concept_id TEXT NOT NULL,
+    publication_state TEXT NOT NULL CHECK (publication_state IN ('READY')),
+    created_at TEXT NOT NULL,
+    UNIQUE(graph_run_pk, section_pk)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_relations (
+    relation_pk TEXT PRIMARY KEY,
+    graph_run_pk TEXT NOT NULL REFERENCES concept_graph_runs(graph_run_pk) ON DELETE CASCADE,
+    source_knowledge_concept_pk TEXT NOT NULL REFERENCES knowledge_concepts(knowledge_concept_pk) ON DELETE RESTRICT,
+    relation_type TEXT NOT NULL CHECK (relation_type IN ('PART_OF', 'EXAMPLE_OF', 'USED_FOR', 'EVALUATES', 'CONTRASTS_WITH')),
+    target_knowledge_concept_pk TEXT NOT NULL REFERENCES knowledge_concepts(knowledge_concept_pk) ON DELETE RESTRICT,
+    rationale TEXT NOT NULL CHECK (length(trim(rationale)) > 0),
+    created_at TEXT NOT NULL,
+    CHECK (source_knowledge_concept_pk <> target_knowledge_concept_pk),
+    UNIQUE(graph_run_pk, source_knowledge_concept_pk, relation_type, target_knowledge_concept_pk)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_relation_evidence (
+    relation_evidence_pk TEXT PRIMARY KEY,
+    relation_pk TEXT NOT NULL REFERENCES knowledge_relations(relation_pk) ON DELETE CASCADE,
+    claim_pk TEXT NOT NULL REFERENCES atomic_claims(claim_pk) ON DELETE RESTRICT,
+    evidence_pk TEXT NOT NULL REFERENCES claim_evidence_spans(evidence_pk) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL,
+    UNIQUE(relation_pk, claim_pk, evidence_pk)
+);
+
+CREATE TABLE IF NOT EXISTS concept_note_publications (
+    concept_note_publication_pk TEXT PRIMARY KEY,
+    knowledge_concept_pk TEXT NOT NULL REFERENCES knowledge_concepts(knowledge_concept_pk) ON DELETE RESTRICT,
+    vault_path TEXT NOT NULL,
+    concepts_dir TEXT NOT NULL,
+    output_path TEXT NOT NULL UNIQUE,
+    managed_sha256 TEXT NOT NULL CHECK (length(managed_sha256) = 64),
+    full_sha256 TEXT NOT NULL CHECK (length(full_sha256) = 64),
+    status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'CONFLICT')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(knowledge_concept_pk, vault_path, concepts_dir)
+);
+
+CREATE TABLE IF NOT EXISTS concept_graph_projection_selections (
+    projection_selection_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    graph_run_pk TEXT NOT NULL REFERENCES concept_graph_runs(graph_run_pk) ON DELETE RESTRICT,
+    vault_path TEXT NOT NULL,
+    lecture_notes_dir TEXT NOT NULL,
+    concepts_dir TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(vault_path, lecture_notes_dir, concepts_dir, lecture_pk)
+);
+
+CREATE TABLE IF NOT EXISTS lecture_anchor_publications (
+    lecture_anchor_publication_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    vault_path TEXT NOT NULL,
+    lecture_notes_dir TEXT NOT NULL,
+    concepts_dir TEXT NOT NULL,
+    output_path TEXT NOT NULL UNIQUE,
+    managed_sha256 TEXT NOT NULL CHECK (length(managed_sha256) = 64),
+    full_sha256 TEXT NOT NULL CHECK (length(full_sha256) = 64),
+    target_published_note_pk TEXT NOT NULL REFERENCES published_notes(published_note_pk) ON DELETE RESTRICT,
+    status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'CONFLICT')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(lecture_pk, vault_path, lecture_notes_dir, concepts_dir)
+);
+
 CREATE TABLE IF NOT EXISTS evaluations (
     evaluation_pk TEXT PRIMARY KEY,
     lecture_pk TEXT REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
@@ -941,6 +1064,22 @@ CREATE TABLE IF NOT EXISTS cost_usage (
     created_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_concept_graph_runs_lecture_created
+    ON concept_graph_runs(lecture_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_knowledge_mentions_concept
+    ON knowledge_concept_mentions(knowledge_concept_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_knowledge_relations_source
+    ON knowledge_relations(source_knowledge_concept_pk, relation_type);
+CREATE INDEX IF NOT EXISTS idx_knowledge_relations_target
+    ON knowledge_relations(target_knowledge_concept_pk, relation_type);
+CREATE INDEX IF NOT EXISTS idx_relation_evidence_relation
+    ON knowledge_relation_evidence(relation_pk);
+CREATE INDEX IF NOT EXISTS idx_concept_note_publications_target
+    ON concept_note_publications(vault_path, concepts_dir);
+CREATE INDEX IF NOT EXISTS idx_graph_projection_target
+    ON concept_graph_projection_selections(vault_path, lecture_notes_dir, concepts_dir);
+CREATE INDEX IF NOT EXISTS idx_lecture_anchor_target
+    ON lecture_anchor_publications(vault_path, lecture_notes_dir, concepts_dir);
 CREATE INDEX IF NOT EXISTS idx_recording_sources_lecture
     ON recording_sources(lecture_pk);
 CREATE INDEX IF NOT EXISTS idx_recording_sources_hash

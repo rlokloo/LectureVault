@@ -235,6 +235,24 @@ class VerificationConfig:
     pricing_version: str = "2026-09-18"
 
 
+
+
+@dataclass(frozen=True)
+class ConceptGraphConfig:
+    provider: str = "openai"
+    model: str = "gpt-5.6-terra"
+    api_key_env: str = "OPENAI_API_KEY"
+    timeout_sec: float = 180.0
+    max_retries: int = 2
+    reasoning_effort: str = "medium"
+    prompt_version: str = "stage1121-grounded-relations-v2"
+    cache_enabled: bool = True
+    max_relations: int = 48
+    input_price_per_million_usd: float = 2.0
+    output_price_per_million_usd: float = 12.0
+    pricing_version: str = "2026-09-19"
+
+
 @dataclass(frozen=True)
 class ObsidianConfig:
     enabled: bool = True
@@ -271,6 +289,7 @@ class AppConfig:
     concept_grouping: ConceptGroupingConfig = field(default_factory=ConceptGroupingConfig)
     note_synthesis: NoteSynthesisConfig = field(default_factory=NoteSynthesisConfig)
     verification: VerificationConfig = field(default_factory=VerificationConfig)
+    concept_graph: ConceptGraphConfig = field(default_factory=ConceptGraphConfig)
     obsidian: ObsidianConfig = field(default_factory=ObsidianConfig)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
 
@@ -329,6 +348,7 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
     concept_grouping_raw = raw.get("concept_grouping", {})
     note_synthesis_raw = raw.get("note_synthesis", {})
     verification_raw = raw.get("verification", {})
+    concept_graph_raw = raw.get("concept_graph", {})
     obsidian_raw = raw.get("obsidian", {})
     transcription_raw = raw.get("transcription", {})
 
@@ -538,6 +558,20 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             input_price_per_million_usd=float(verification_raw.get("input_price_per_million_usd", 2.0)),
             output_price_per_million_usd=float(verification_raw.get("output_price_per_million_usd", 12.0)),
             pricing_version=str(verification_raw.get("pricing_version", "2026-09-18")),
+        ),
+        concept_graph=ConceptGraphConfig(
+            provider=str(concept_graph_raw.get("provider", "openai")),
+            model=str(concept_graph_raw.get("model", "gpt-5.6-terra")),
+            api_key_env=str(concept_graph_raw.get("api_key_env", "OPENAI_API_KEY")),
+            timeout_sec=float(concept_graph_raw.get("timeout_sec", 180.0)),
+            max_retries=int(concept_graph_raw.get("max_retries", 2)),
+            reasoning_effort=str(concept_graph_raw.get("reasoning_effort", "medium")),
+            prompt_version=str(concept_graph_raw.get("prompt_version", "stage1121-grounded-relations-v2")),
+            cache_enabled=bool(concept_graph_raw.get("cache_enabled", True)),
+            max_relations=max(0, int(concept_graph_raw.get("max_relations", 48))),
+            input_price_per_million_usd=float(concept_graph_raw.get("input_price_per_million_usd", 2.0)),
+            output_price_per_million_usd=float(concept_graph_raw.get("output_price_per_million_usd", 12.0)),
+            pricing_version=str(concept_graph_raw.get("pricing_version", "2026-09-19")),
         ),
         obsidian=ObsidianConfig(
             enabled=bool(obsidian_raw.get("enabled", True)),

@@ -70,6 +70,15 @@ from .models import (
     VerificationResolutionOverride,
     NotePublicationRun,
     PublishedNote,
+    ConceptGraphRun,
+    KnowledgeConcept,
+    KnowledgeConceptAlias,
+    KnowledgeConceptMention,
+    KnowledgeRelation,
+    KnowledgeRelationEvidence,
+    ConceptNotePublication,
+    ConceptGraphProjectionSelection,
+    LectureAnchorPublication,
 )
 
 
@@ -80,6 +89,43 @@ def utc_now_iso() -> str:
 def new_pk(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex}"
 
+
+
+
+def _row_to_concept_graph_run(row: sqlite3.Row) -> ConceptGraphRun:
+    return ConceptGraphRun(**dict(row))
+
+
+def _row_to_knowledge_concept(row: sqlite3.Row) -> KnowledgeConcept:
+    return KnowledgeConcept(**dict(row))
+
+
+def _row_to_knowledge_concept_alias(row: sqlite3.Row) -> KnowledgeConceptAlias:
+    return KnowledgeConceptAlias(**dict(row))
+
+
+def _row_to_knowledge_concept_mention(row: sqlite3.Row) -> KnowledgeConceptMention:
+    return KnowledgeConceptMention(**dict(row))
+
+
+def _row_to_knowledge_relation(row: sqlite3.Row) -> KnowledgeRelation:
+    return KnowledgeRelation(**dict(row))
+
+
+def _row_to_knowledge_relation_evidence(row: sqlite3.Row) -> KnowledgeRelationEvidence:
+    return KnowledgeRelationEvidence(**dict(row))
+
+
+def _row_to_concept_note_publication(row: sqlite3.Row) -> ConceptNotePublication:
+    return ConceptNotePublication(**dict(row))
+
+
+def _row_to_concept_graph_projection_selection(row: sqlite3.Row) -> ConceptGraphProjectionSelection:
+    return ConceptGraphProjectionSelection(**dict(row))
+
+
+def _row_to_lecture_anchor_publication(row: sqlite3.Row) -> LectureAnchorPublication:
+    return LectureAnchorPublication(**dict(row))
 
 def _row_to_course(row: sqlite3.Row) -> Course:
     return Course(**dict(row))
@@ -5472,6 +5518,19 @@ class LectureVaultRepository:
         finally:
             conn.close()
 
+    def list_published_notes_for_target(self, *, vault_path: str | Path, lecture_notes_dir: str) -> list[PublishedNote]:
+        target_vault = str(Path(vault_path).expanduser().resolve())
+        target_dir = lecture_notes_dir.strip().strip("/\\") or "LectureVault"
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(
+                """SELECT p.* FROM published_notes p
+                   JOIN note_publication_runs r ON r.publication_run_pk = p.publication_run_pk
+                   WHERE r.vault_path=? AND r.lecture_notes_dir=?
+                   ORDER BY p.lecture_pk, p.version_number, p.created_at""",
+                (target_vault, target_dir),
+            ).fetchall()
+            return [_row_to_published_note(r) for r in rows]
+
     def next_published_note_version(
         self,
         lecture_pk: str,
@@ -5533,3 +5592,322 @@ class LectureVaultRepository:
             conn.execute("UPDATE note_publication_runs SET status='COMPLETED', completed_at=COALESCE(completed_at, ?) WHERE publication_run_pk=?", (now, publication_run_pk))
             row = conn.execute("SELECT * FROM note_publication_runs WHERE publication_run_pk=?", (publication_run_pk,)).fetchone()
             return _row_to_note_publication_run(row)
+
+    # --- Stage 11.2 concept knowledge graph ---------------------------------
+    def create_concept_graph_run(self, *, lecture_pk: str, resolution_run_pk: str, resolved_note_run_pk: str,
+                                 verification_run_pk: str, contract_version: str, extractor_version: str,
+                                 input_hash: str, provider: str | None, model: str | None,
+                                 reasoning_effort: str | None, prompt_version: str | None,
+                                 prompt_sha256: str | None, output_schema_sha256: str | None):
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                """SELECT * FROM concept_graph_runs WHERE resolution_run_pk=? AND contract_version=? AND extractor_version=? AND input_hash=?""",
+                (resolution_run_pk, contract_version, extractor_version, input_hash),
+            ).fetchone()
+            if row is not None:
+                return _row_to_concept_graph_run(row), True
+            pk = new_pk("graph")
+            conn.execute(
+                """INSERT INTO concept_graph_runs(
+                    graph_run_pk, lecture_pk, resolution_run_pk, resolved_note_run_pk, verification_run_pk,
+                    contract_version, extractor_version, input_hash, provider, model, reasoning_effort,
+                    prompt_version, prompt_sha256, output_schema_sha256, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?)""",
+                (pk, lecture_pk, resolution_run_pk, resolved_note_run_pk, verification_run_pk, contract_version,
+                 extractor_version, input_hash, provider, model, reasoning_effort, prompt_version, prompt_sha256,
+                 output_schema_sha256, now),
+            )
+            row = conn.execute("SELECT * FROM concept_graph_runs WHERE graph_run_pk=?", (pk,)).fetchone()
+            return _row_to_concept_graph_run(row), False
+
+    def get_concept_graph_run(self, graph_run_pk: str) -> ConceptGraphRun | None:
+        with open_connection(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM concept_graph_runs WHERE graph_run_pk=?", (graph_run_pk,)).fetchone()
+            return None if row is None else _row_to_concept_graph_run(row)
+
+    def finalize_concept_graph_run(self, graph_run_pk: str, *, artifact_path: str | Path, artifact_sha256: str,
+                                   report_path: str | Path, report_sha256: str) -> ConceptGraphRun:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            conn.execute(
+                """UPDATE concept_graph_runs SET status='COMPLETED', artifact_path=?, artifact_sha256=?,
+                   report_path=?, report_sha256=?, completed_at=COALESCE(completed_at, ?) WHERE graph_run_pk=?""",
+                (str(Path(artifact_path).resolve()), artifact_sha256.lower(), str(Path(report_path).resolve()), report_sha256.lower(), now, graph_run_pk),
+            )
+            row = conn.execute("SELECT * FROM concept_graph_runs WHERE graph_run_pk=?", (graph_run_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Concept graph run not found: {graph_run_pk}")
+            return _row_to_concept_graph_run(row)
+
+    def get_or_create_knowledge_concept(self, *, canonical_name_en: str, canonical_name_ko: str,
+                                        normalized_name: str, concept_kind: str, preferred_slug: str) -> KnowledgeConcept:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM knowledge_concepts WHERE normalized_name=? AND concept_kind=?",
+                (normalized_name, concept_kind),
+            ).fetchone()
+            if row is not None:
+                return _row_to_knowledge_concept(row)
+            slug = preferred_slug
+            suffix = 2
+            while conn.execute("SELECT 1 FROM knowledge_concepts WHERE note_slug=?", (slug,)).fetchone():
+                slug = f"{preferred_slug} ({suffix})"; suffix += 1
+            pk = new_pk("knowledgeconcept")
+            conn.execute(
+                """INSERT INTO knowledge_concepts(
+                    knowledge_concept_pk, canonical_name_en, canonical_name_ko, normalized_name,
+                    concept_kind, note_slug, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (pk, canonical_name_en, canonical_name_ko, normalized_name, concept_kind, slug, now, now),
+            )
+            row = conn.execute("SELECT * FROM knowledge_concepts WHERE knowledge_concept_pk=?", (pk,)).fetchone()
+            return _row_to_knowledge_concept(row)
+
+    def get_knowledge_concept(self, knowledge_concept_pk: str) -> KnowledgeConcept | None:
+        with open_connection(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM knowledge_concepts WHERE knowledge_concept_pk=?", (knowledge_concept_pk,)).fetchone()
+            return None if row is None else _row_to_knowledge_concept(row)
+
+    def list_knowledge_concepts(self) -> list[KnowledgeConcept]:
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute("SELECT * FROM knowledge_concepts ORDER BY canonical_name_en, knowledge_concept_pk").fetchall()
+            return [_row_to_knowledge_concept(r) for r in rows]
+
+    def add_knowledge_concept_alias(self, knowledge_concept_pk: str, alias_text: str, language: str | None = None) -> KnowledgeConceptAlias:
+        normalized = " ".join(alias_text.casefold().split())
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM knowledge_concept_aliases WHERE knowledge_concept_pk=? AND normalized_alias=?",
+                (knowledge_concept_pk, normalized),
+            ).fetchone()
+            if row is None:
+                pk = new_pk("conceptalias")
+                conn.execute(
+                    "INSERT INTO knowledge_concept_aliases(alias_pk, knowledge_concept_pk, alias_text, normalized_alias, language, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (pk, knowledge_concept_pk, alias_text, normalized, language, now),
+                )
+                row = conn.execute("SELECT * FROM knowledge_concept_aliases WHERE alias_pk=?", (pk,)).fetchone()
+            return _row_to_knowledge_concept_alias(row)
+
+    def list_knowledge_concept_aliases(self, knowledge_concept_pk: str) -> list[KnowledgeConceptAlias]:
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute("SELECT * FROM knowledge_concept_aliases WHERE knowledge_concept_pk=? ORDER BY alias_text", (knowledge_concept_pk,)).fetchall()
+            return [_row_to_knowledge_concept_alias(r) for r in rows]
+
+    def add_knowledge_concept_mention(self, *, graph_run_pk: str, knowledge_concept_pk: str, lecture_pk: str,
+                                      concept_pk: str, section_pk: str, concept_id: str, publication_state: str) -> KnowledgeConceptMention:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM knowledge_concept_mentions WHERE graph_run_pk=? AND section_pk=?", (graph_run_pk, section_pk)).fetchone()
+            if row is None:
+                pk = new_pk("conceptmention")
+                conn.execute(
+                    """INSERT INTO knowledge_concept_mentions(
+                        mention_pk, graph_run_pk, knowledge_concept_pk, lecture_pk, concept_pk, section_pk,
+                        concept_id, publication_state, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (pk, graph_run_pk, knowledge_concept_pk, lecture_pk, concept_pk, section_pk, concept_id, publication_state, now),
+                )
+                row = conn.execute("SELECT * FROM knowledge_concept_mentions WHERE mention_pk=?", (pk,)).fetchone()
+            return _row_to_knowledge_concept_mention(row)
+
+    def list_knowledge_concept_mentions(self, *, graph_run_pk: str | None = None, knowledge_concept_pk: str | None = None) -> list[KnowledgeConceptMention]:
+        query = "SELECT * FROM knowledge_concept_mentions WHERE 1=1"; params: list[str] = []
+        if graph_run_pk is not None:
+            query += " AND graph_run_pk=?"; params.append(graph_run_pk)
+        if knowledge_concept_pk is not None:
+            query += " AND knowledge_concept_pk=?"; params.append(knowledge_concept_pk)
+        query += " ORDER BY created_at, mention_pk"
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [_row_to_knowledge_concept_mention(r) for r in rows]
+
+    def add_knowledge_relation(self, *, graph_run_pk: str, source_knowledge_concept_pk: str, relation_type: str,
+                               target_knowledge_concept_pk: str, rationale: str) -> KnowledgeRelation:
+        if relation_type not in {"PART_OF", "EXAMPLE_OF", "USED_FOR", "EVALUATES", "CONTRASTS_WITH"}:
+            raise ValueError("Unsupported knowledge relation type")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM knowledge_relations WHERE graph_run_pk=? AND source_knowledge_concept_pk=? AND relation_type=? AND target_knowledge_concept_pk=?",
+                (graph_run_pk, source_knowledge_concept_pk, relation_type, target_knowledge_concept_pk),
+            ).fetchone()
+            if row is None:
+                pk = new_pk("knowledgeedge")
+                conn.execute(
+                    """INSERT INTO knowledge_relations(
+                        relation_pk, graph_run_pk, source_knowledge_concept_pk, relation_type,
+                        target_knowledge_concept_pk, rationale, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (pk, graph_run_pk, source_knowledge_concept_pk, relation_type, target_knowledge_concept_pk, rationale, now),
+                )
+                row = conn.execute("SELECT * FROM knowledge_relations WHERE relation_pk=?", (pk,)).fetchone()
+            return _row_to_knowledge_relation(row)
+
+    def list_knowledge_relations(self, graph_run_pk: str | None = None) -> list[KnowledgeRelation]:
+        with open_connection(self.db_path) as conn:
+            if graph_run_pk is None:
+                rows = conn.execute("SELECT * FROM knowledge_relations ORDER BY created_at, relation_pk").fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM knowledge_relations WHERE graph_run_pk=? ORDER BY created_at, relation_pk", (graph_run_pk,)).fetchall()
+            return [_row_to_knowledge_relation(r) for r in rows]
+
+    def add_knowledge_relation_evidence(self, *, relation_pk: str, claim_pk: str, evidence_pk: str) -> KnowledgeRelationEvidence:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM knowledge_relation_evidence WHERE relation_pk=? AND claim_pk=? AND evidence_pk=?", (relation_pk, claim_pk, evidence_pk)).fetchone()
+            if row is None:
+                pk = new_pk("edgeevidence")
+                conn.execute("INSERT INTO knowledge_relation_evidence(relation_evidence_pk, relation_pk, claim_pk, evidence_pk, created_at) VALUES (?, ?, ?, ?, ?)", (pk, relation_pk, claim_pk, evidence_pk, now))
+                row = conn.execute("SELECT * FROM knowledge_relation_evidence WHERE relation_evidence_pk=?", (pk,)).fetchone()
+            return _row_to_knowledge_relation_evidence(row)
+
+    def list_knowledge_relation_evidence(self, relation_pk: str | None = None) -> list[KnowledgeRelationEvidence]:
+        with open_connection(self.db_path) as conn:
+            if relation_pk is None:
+                rows = conn.execute("SELECT * FROM knowledge_relation_evidence ORDER BY created_at, relation_evidence_pk").fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM knowledge_relation_evidence WHERE relation_pk=? ORDER BY created_at, relation_evidence_pk", (relation_pk,)).fetchall()
+            return [_row_to_knowledge_relation_evidence(r) for r in rows]
+
+    def get_concept_note_publication(self, *, knowledge_concept_pk: str, vault_path: str | Path, concepts_dir: str) -> ConceptNotePublication | None:
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM concept_note_publications WHERE knowledge_concept_pk=? AND vault_path=? AND concepts_dir=?",
+                (knowledge_concept_pk, str(Path(vault_path).resolve()), concepts_dir),
+            ).fetchone()
+            return None if row is None else _row_to_concept_note_publication(row)
+
+    def upsert_concept_note_publication(self, *, knowledge_concept_pk: str, vault_path: str | Path, concepts_dir: str,
+                                        output_path: str | Path, managed_sha256: str, full_sha256: str, status: str = "ACTIVE") -> ConceptNotePublication:
+        if status not in {"ACTIVE", "CONFLICT"}:
+            raise ValueError("Unsupported concept publication status")
+        now = utc_now_iso(); vault = str(Path(vault_path).resolve()); output = str(Path(output_path).resolve())
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM concept_note_publications WHERE knowledge_concept_pk=? AND vault_path=? AND concepts_dir=?", (knowledge_concept_pk, vault, concepts_dir)).fetchone()
+            if row is None:
+                pk = new_pk("conceptpublication")
+                conn.execute(
+                    """INSERT INTO concept_note_publications(
+                        concept_note_publication_pk, knowledge_concept_pk, vault_path, concepts_dir, output_path,
+                        managed_sha256, full_sha256, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (pk, knowledge_concept_pk, vault, concepts_dir, output, managed_sha256, full_sha256, status, now, now),
+                )
+                row = conn.execute("SELECT * FROM concept_note_publications WHERE concept_note_publication_pk=?", (pk,)).fetchone()
+            elif (row["output_path"], row["managed_sha256"], row["full_sha256"], row["status"]) != (output, managed_sha256, full_sha256, status):
+                conn.execute(
+                    """UPDATE concept_note_publications SET output_path=?, managed_sha256=?, full_sha256=?, status=?, updated_at=? WHERE concept_note_publication_pk=?""",
+                    (output, managed_sha256, full_sha256, status, now, row["concept_note_publication_pk"]),
+                )
+                row = conn.execute("SELECT * FROM concept_note_publications WHERE concept_note_publication_pk=?", (row["concept_note_publication_pk"],)).fetchone()
+            return _row_to_concept_note_publication(row)
+
+    def list_concept_note_publications(self, *, vault_path: str | Path, concepts_dir: str) -> list[ConceptNotePublication]:
+        vault = str(Path(vault_path).resolve())
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM concept_note_publications WHERE vault_path=? AND concepts_dir=? ORDER BY created_at, concept_note_publication_pk",
+                (vault, concepts_dir),
+            ).fetchall()
+            return [_row_to_concept_note_publication(r) for r in rows]
+
+    def get_concept_graph_projection_selection(self, *, lecture_pk: str, vault_path: str | Path,
+                                               lecture_notes_dir: str, concepts_dir: str) -> ConceptGraphProjectionSelection | None:
+        vault = str(Path(vault_path).resolve())
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                """SELECT * FROM concept_graph_projection_selections
+                   WHERE lecture_pk=? AND vault_path=? AND lecture_notes_dir=? AND concepts_dir=?""",
+                (lecture_pk, vault, lecture_notes_dir, concepts_dir),
+            ).fetchone()
+            return None if row is None else _row_to_concept_graph_projection_selection(row)
+
+    def list_concept_graph_projection_selections(self, *, vault_path: str | Path, lecture_notes_dir: str,
+                                                  concepts_dir: str) -> list[ConceptGraphProjectionSelection]:
+        vault = str(Path(vault_path).resolve())
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(
+                """SELECT * FROM concept_graph_projection_selections
+                   WHERE vault_path=? AND lecture_notes_dir=? AND concepts_dir=?
+                   ORDER BY created_at, projection_selection_pk""",
+                (vault, lecture_notes_dir, concepts_dir),
+            ).fetchall()
+            return [_row_to_concept_graph_projection_selection(r) for r in rows]
+
+    def set_concept_graph_projection_selection(self, *, lecture_pk: str, graph_run_pk: str, vault_path: str | Path,
+                                               lecture_notes_dir: str, concepts_dir: str) -> ConceptGraphProjectionSelection:
+        vault = str(Path(vault_path).resolve()); now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            graph = conn.execute(
+                "SELECT lecture_pk, status FROM concept_graph_runs WHERE graph_run_pk=?", (graph_run_pk,)
+            ).fetchone()
+            if graph is None or graph["lecture_pk"] != lecture_pk or graph["status"] != "COMPLETED":
+                raise ValueError("Projection selection requires a COMPLETED graph belonging to the lecture")
+            row = conn.execute(
+                """SELECT * FROM concept_graph_projection_selections
+                   WHERE lecture_pk=? AND vault_path=? AND lecture_notes_dir=? AND concepts_dir=?""",
+                (lecture_pk, vault, lecture_notes_dir, concepts_dir),
+            ).fetchone()
+            if row is None:
+                pk = new_pk("graphprojection")
+                conn.execute(
+                    """INSERT INTO concept_graph_projection_selections(
+                        projection_selection_pk, lecture_pk, graph_run_pk, vault_path, lecture_notes_dir, concepts_dir, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (pk, lecture_pk, graph_run_pk, vault, lecture_notes_dir, concepts_dir, now, now),
+                )
+                row = conn.execute("SELECT * FROM concept_graph_projection_selections WHERE projection_selection_pk=?", (pk,)).fetchone()
+            elif row["graph_run_pk"] != graph_run_pk:
+                conn.execute(
+                    "UPDATE concept_graph_projection_selections SET graph_run_pk=?, updated_at=? WHERE projection_selection_pk=?",
+                    (graph_run_pk, now, row["projection_selection_pk"]),
+                )
+                row = conn.execute("SELECT * FROM concept_graph_projection_selections WHERE projection_selection_pk=?", (row["projection_selection_pk"],)).fetchone()
+            return _row_to_concept_graph_projection_selection(row)
+
+    def get_lecture_anchor_publication(self, *, lecture_pk: str, vault_path: str | Path, lecture_notes_dir: str,
+                                       concepts_dir: str) -> LectureAnchorPublication | None:
+        vault = str(Path(vault_path).resolve())
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                """SELECT * FROM lecture_anchor_publications
+                   WHERE lecture_pk=? AND vault_path=? AND lecture_notes_dir=? AND concepts_dir=?""",
+                (lecture_pk, vault, lecture_notes_dir, concepts_dir),
+            ).fetchone()
+            return None if row is None else _row_to_lecture_anchor_publication(row)
+
+    def upsert_lecture_anchor_publication(self, *, lecture_pk: str, vault_path: str | Path, lecture_notes_dir: str,
+                                          concepts_dir: str, output_path: str | Path, managed_sha256: str,
+                                          full_sha256: str, target_published_note_pk: str, status: str = "ACTIVE") -> LectureAnchorPublication:
+        if status not in {"ACTIVE", "CONFLICT"}:
+            raise ValueError("Unsupported lecture anchor publication status")
+        now = utc_now_iso(); vault = str(Path(vault_path).resolve()); output = str(Path(output_path).resolve())
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                """SELECT * FROM lecture_anchor_publications
+                   WHERE lecture_pk=? AND vault_path=? AND lecture_notes_dir=? AND concepts_dir=?""",
+                (lecture_pk, vault, lecture_notes_dir, concepts_dir),
+            ).fetchone()
+            values = (output, managed_sha256, full_sha256, target_published_note_pk, status)
+            if row is None:
+                pk = new_pk("lectureanchor")
+                conn.execute(
+                    """INSERT INTO lecture_anchor_publications(
+                        lecture_anchor_publication_pk, lecture_pk, vault_path, lecture_notes_dir, concepts_dir, output_path,
+                        managed_sha256, full_sha256, target_published_note_pk, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (pk, lecture_pk, vault, lecture_notes_dir, concepts_dir, output, managed_sha256, full_sha256, target_published_note_pk, status, now, now),
+                )
+                row = conn.execute("SELECT * FROM lecture_anchor_publications WHERE lecture_anchor_publication_pk=?", (pk,)).fetchone()
+            elif (row["output_path"], row["managed_sha256"], row["full_sha256"], row["target_published_note_pk"], row["status"]) != values:
+                conn.execute(
+                    """UPDATE lecture_anchor_publications SET output_path=?, managed_sha256=?, full_sha256=?,
+                       target_published_note_pk=?, status=?, updated_at=? WHERE lecture_anchor_publication_pk=?""",
+                    (*values, now, row["lecture_anchor_publication_pk"]),
+                )
+                row = conn.execute("SELECT * FROM lecture_anchor_publications WHERE lecture_anchor_publication_pk=?", (row["lecture_anchor_publication_pk"],)).fetchone()
+            return _row_to_lecture_anchor_publication(row)

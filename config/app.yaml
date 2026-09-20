@@ -12,6 +12,20 @@ logging:
   level: INFO
   file_name: lecturevault.log
 
+concept_graph:
+  provider: openai
+  model: gpt-5.6-terra
+  api_key_env: OPENAI_API_KEY
+  timeout_sec: 180
+  max_retries: 2
+  reasoning_effort: medium
+  prompt_version: stage1121-grounded-relations-v2
+  cache_enabled: true
+  max_relations: 48
+  input_price_per_million_usd: 2.0
+  output_price_per_million_usd: 12.0
+  pricing_version: 2026-09-19
+
 obsidian:
   enabled: true
   vault_path: data/obsidian_vault

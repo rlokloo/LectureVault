@@ -800,3 +800,124 @@ class PublishedNote:
     held_section_count: int
     warning_count: int
     created_at: str
+
+@dataclass(frozen=True)
+class ConceptGraphRun:
+    graph_run_pk: str
+    lecture_pk: str
+    resolution_run_pk: str
+    resolved_note_run_pk: str
+    verification_run_pk: str
+    contract_version: str
+    extractor_version: str
+    input_hash: str
+    provider: str | None
+    model: str | None
+    reasoning_effort: str | None
+    prompt_version: str | None
+    prompt_sha256: str | None
+    output_schema_sha256: str | None
+    status: str
+    artifact_path: str | None
+    artifact_sha256: str | None
+    report_path: str | None
+    report_sha256: str | None
+    created_at: str
+    completed_at: str | None
+
+
+@dataclass(frozen=True)
+class KnowledgeConcept:
+    knowledge_concept_pk: str
+    canonical_name_en: str
+    canonical_name_ko: str
+    normalized_name: str
+    concept_kind: str
+    note_slug: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class KnowledgeConceptAlias:
+    alias_pk: str
+    knowledge_concept_pk: str
+    alias_text: str
+    normalized_alias: str
+    language: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class KnowledgeConceptMention:
+    mention_pk: str
+    graph_run_pk: str
+    knowledge_concept_pk: str
+    lecture_pk: str
+    concept_pk: str
+    section_pk: str
+    concept_id: str
+    publication_state: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class KnowledgeRelation:
+    relation_pk: str
+    graph_run_pk: str
+    source_knowledge_concept_pk: str
+    relation_type: str
+    target_knowledge_concept_pk: str
+    rationale: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class KnowledgeRelationEvidence:
+    relation_evidence_pk: str
+    relation_pk: str
+    claim_pk: str
+    evidence_pk: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class ConceptNotePublication:
+    concept_note_publication_pk: str
+    knowledge_concept_pk: str
+    vault_path: str
+    concepts_dir: str
+    output_path: str
+    managed_sha256: str
+    full_sha256: str
+    status: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ConceptGraphProjectionSelection:
+    projection_selection_pk: str
+    lecture_pk: str
+    graph_run_pk: str
+    vault_path: str
+    lecture_notes_dir: str
+    concepts_dir: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class LectureAnchorPublication:
+    lecture_anchor_publication_pk: str
+    lecture_pk: str
+    vault_path: str
+    lecture_notes_dir: str
+    concepts_dir: str
+    output_path: str
+    managed_sha256: str
+    full_sha256: str
+    target_published_note_pk: str
+    status: str
+    created_at: str
+    updated_at: str

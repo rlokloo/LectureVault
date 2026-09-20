@@ -355,3 +355,13 @@ lecturevault publish-note \
   --resolution-run-pk <resolution_run_pk> \
   --vault-path "/path/to/ObsidianVault"
 ```
+
+## Stage 11.2 concept knowledge graph
+
+LectureVault can build a stable academic concept graph from a completed Stage 10.3 resolution run. The internal SQLite graph is the source of truth; Obsidian Concept Notes and wikilinks are a projection for browsing. Held sections, lab procedures, and administrative sections are excluded from verified academic graph construction.
+
+Commands:
+- `lecturevault build-concept-graph --lecture-id ... --resolution-run-pk ...`
+- `lecturevault list-concepts`
+- `lecturevault show-concept --concept-pk ...`
+- `lecturevault publish-concept-graph --lecture-id ... --graph-run-pk ... --vault-path ...`

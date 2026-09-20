@@ -108,7 +108,16 @@ class ObsidianPublisher:
         self.vault_path = Path(vault_path).expanduser().resolve()
         self.lecture_notes_dir = lecture_notes_dir.strip().strip("/\\") or "LectureVault"
 
-    def publish(self, *, lecture_id: str, resolution_run_pk: str) -> ObsidianPublicationReport:
+    def publish(
+        self,
+        *,
+        lecture_id: str,
+        resolution_run_pk: str,
+        concept_links: dict[str, str] | None = None,
+        renderer_version: str = OBSIDIAN_RENDERER_VERSION,
+        contract_version: str = PUBLICATION_CONTRACT_VERSION,
+        graph_run_pk: str | None = None,
+    ) -> ObsidianPublicationReport:
         rr = self.repository.get_verification_resolution_run(resolution_run_pk)
         if rr is None:
             raise ObsidianPublicationError(f"Resolution run not found: {resolution_run_pk}")
@@ -160,8 +169,10 @@ class ObsidianPublisher:
             "final_status": rr.final_status,
             "effective_held_section_pks": sorted(effective_held),
             "accepted_warning_section_pks": sorted(accepted_warnings),
-            "contract_version": PUBLICATION_CONTRACT_VERSION,
-            "renderer_version": OBSIDIAN_RENDERER_VERSION,
+            "contract_version": contract_version,
+            "renderer_version": renderer_version,
+            "concept_links": dict(sorted((concept_links or {}).items())),
+            "graph_run_pk": graph_run_pk,
             "vault_path": str(self.vault_path),
             "lecture_notes_dir": self.lecture_notes_dir,
         }
@@ -171,8 +182,8 @@ class ObsidianPublisher:
             resolution_run_pk=rr.resolution_run_pk,
             resolved_note_run_pk=note_run.note_run_pk,
             verification_run_pk=verification_run.verification_run_pk,
-            contract_version=PUBLICATION_CONTRACT_VERSION,
-            renderer_version=OBSIDIAN_RENDERER_VERSION,
+            contract_version=contract_version,
+            renderer_version=renderer_version,
             input_hash=input_hash,
             vault_path=self.vault_path,
             lecture_notes_dir=self.lecture_notes_dir,
@@ -221,6 +232,8 @@ class ObsidianPublisher:
             version_number=version,
             effective_held=effective_held,
             accepted_warnings=accepted_warnings,
+            concept_links=concept_links or {},
+            graph_run_pk=graph_run_pk,
         )
         data = content.encode("utf-8")
         content_sha = _sha256_bytes(data)
@@ -247,7 +260,7 @@ class ObsidianPublisher:
             schema_version=PUBLICATION_ARTIFACT_SCHEMA,
             sha256=content_sha,
             producer="LectureVault",
-            producer_version=OBSIDIAN_RENDERER_VERSION,
+            producer_version=renderer_version,
         )
         return ObsidianPublicationReport(
             publication_run_pk=pub_run.publication_run_pk,
@@ -308,7 +321,8 @@ class ObsidianPublisher:
         return omitted
 
     def _render(self, *, lecture, course, note_run, verification_run, rr, version_number: int,
-                effective_held: set[str], accepted_warnings: set[str]) -> str:
+                effective_held: set[str], accepted_warnings: set[str], concept_links: dict[str, str],
+                graph_run_pk: str | None) -> str:
         sections = self.repository.list_note_concept_sections(note_run.note_run_pk)
         units = self.repository.list_note_summary_units(note_run.note_run_pk)
         enrichments = self.repository.list_note_ai_enrichments(note_run.note_run_pk)
@@ -348,7 +362,10 @@ class ObsidianPublisher:
             "resolution_run_pk": rr.resolution_run_pk,
             "held_section_count": len(effective_held),
             "warning_count": len(accepted_warnings),
+            "tags": ["lecturevault/lecture"],
         }
+        if graph_run_pk:
+            frontmatter["concept_graph_run_pk"] = graph_run_pk
         lines = ["---", _safe_yaml(frontmatter), "---", "", f"# {course.name_en}", "", f"**{lecture.lecture_date.isoformat()} · L{lecture.lecture_sequence:02d}**", ""]
         if effective_held:
             lines.extend([f"> Verified publication with {len(effective_held)} section(s) held for review.", ""])
@@ -373,7 +390,10 @@ class ObsidianPublisher:
                 continue
             lines.extend([f"## {headings[klass]}", ""])
             for section in sorted(rows, key=lambda x: x.section_order):
-                lines.extend([f"### {section.display_name_en} · {section.display_name_ko}", "", "#### English"])
+                title = f"{section.display_name_en} · {section.display_name_ko}"
+                target = concept_links.get(section.concept_id)
+                heading = f"### [[{target}|{title}]]" if target else f"### {title}"
+                lines.extend([heading, "", "#### English"])
                 pair_map: dict[str, dict[str, Any]] = {}
                 for u in units_by_section.get(section.section_pk, []):
                     pair_map.setdefault(u.pair_id, {})[u.language] = u

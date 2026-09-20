@@ -42,6 +42,8 @@ from lecturevault.verification.resolution import (
     TargetedResolutionReverifier,
 )
 from lecturevault.publication.obsidian import ObsidianPublisher
+from lecturevault.publication.concepts import ConceptGraphPublisher
+from lecturevault.knowledge_graph import ConceptGraphBuilder, OpenAIRelationExtractor
 from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
 from lecturevault.recorder.markers import MarkerType
@@ -1538,6 +1540,12 @@ def cmd_publish_note(args: argparse.Namespace) -> int:
         vault_path=vault_path,
         lecture_notes_dir=lecture_notes_dir,
     ).publish(lecture_id=args.lecture_id, resolution_run_pk=args.resolution_run_pk)
+    anchor_sync = ConceptGraphPublisher(
+        repository=repo,
+        vault_path=vault_path,
+        lecture_notes_dir=lecture_notes_dir,
+        concepts_dir=f"{lecture_notes_dir}/Concepts",
+    ).sync_anchor_for_publication(lecture_id=args.lecture_id, lecture_pub=report)
     print(f"publication_run_pk={report.publication_run_pk}")
     print(f"published_note_pk={report.published_note_pk}")
     print(f"lecture_id={report.lecture_id}")
@@ -1549,8 +1557,95 @@ def cmd_publish_note(args: argparse.Namespace) -> int:
     print(f"wrote_file={str(report.wrote_file).lower()}")
     print(f"output_path={report.output_path}")
     print(f"content_sha256={report.content_sha256}")
+    if anchor_sync is not None:
+        anchor_path, anchor_created, anchor_updated = anchor_sync
+        print(f"lecture_anchor_path={anchor_path}")
+        print(f"lecture_anchor_created={str(anchor_created).lower()}")
+        print(f"lecture_anchor_updated={str(anchor_updated).lower()}")
     return 0
 
+
+
+
+def cmd_build_concept_graph(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    backend = OpenAIRelationExtractor(
+        config=app_config.concept_graph,
+        cache_dir=app_config.paths.data_dir / "cache" / "concept_graph",
+    )
+    report = ConceptGraphBuilder(
+        repository=repo,
+        config=app_config.concept_graph,
+        backend=backend,
+        output_root=app_config.paths.data_dir / "concept_graph",
+        cache_root=app_config.paths.data_dir / "cache" / "concept_graph",
+    ).build(lecture_id=args.lecture_id, resolution_run_pk=args.resolution_run_pk)
+    print(f"graph_run_pk={report.graph_run_pk}")
+    print(f"lecture_id={report.lecture_id}")
+    print(f"knowledge_concept_count={report.knowledge_concept_count}")
+    print(f"mention_count={report.mention_count}")
+    print(f"relation_count={report.relation_count}")
+    print(f"provider_call_count={report.provider_call_count}")
+    if report.input_tokens is not None: print(f"input_tokens={report.input_tokens}")
+    if report.output_tokens is not None: print(f"output_tokens={report.output_tokens}")
+    if report.estimated_cost_usd is not None: print(f"estimated_cost_usd={report.estimated_cost_usd:.8f}")
+    print(f"reused={str(report.reused).lower()}")
+    print(f"artifact_path={report.artifact_path}")
+    print(f"artifact_sha256={report.artifact_sha256}")
+    print(f"report_path={report.report_path}")
+    return 0
+
+
+def cmd_list_concepts(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    rows = repo.list_knowledge_concepts()
+    print(f"concept_count={len(rows)}")
+    for row in rows:
+        mentions = repo.list_knowledge_concept_mentions(knowledge_concept_pk=row.knowledge_concept_pk)
+        print(f"concept_pk={row.knowledge_concept_pk}|name_en={row.canonical_name_en}|name_ko={row.canonical_name_ko}|slug={row.note_slug}|mentions={len(mentions)}")
+    return 0
+
+
+def cmd_show_concept(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    row = repo.get_knowledge_concept(args.concept_pk)
+    if row is None:
+        raise KeyError(f"Knowledge concept not found: {args.concept_pk}")
+    print(f"concept_pk={row.knowledge_concept_pk}")
+    print(f"name_en={row.canonical_name_en}")
+    print(f"name_ko={row.canonical_name_ko}")
+    print(f"slug={row.note_slug}")
+    for alias in repo.list_knowledge_concept_aliases(row.knowledge_concept_pk):
+        print(f"alias={alias.alias_text}|language={alias.language}")
+    for mention in repo.list_knowledge_concept_mentions(knowledge_concept_pk=row.knowledge_concept_pk):
+        lecture = repo.get_lecture_by_pk(mention.lecture_pk)
+        print(f"mention={mention.mention_pk}|lecture_id={lecture.lecture_id if lecture else mention.lecture_pk}|concept_id={mention.concept_id}|state={mention.publication_state}")
+    for rel in repo.list_knowledge_relations():
+        if rel.source_knowledge_concept_pk == row.knowledge_concept_pk or rel.target_knowledge_concept_pk == row.knowledge_concept_pk:
+            print(f"relation={rel.relation_pk}|source={rel.source_knowledge_concept_pk}|type={rel.relation_type}|target={rel.target_knowledge_concept_pk}|rationale={rel.rationale}")
+    return 0
+
+
+def cmd_publish_concept_graph(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    vault_path = Path(args.vault_path).expanduser() if args.vault_path else app_config.obsidian.vault_path
+    if vault_path is None:
+        raise ValueError("Obsidian vault path is not configured")
+    lecture_notes_dir = args.lecture_notes_dir or app_config.obsidian.lecture_notes_dir
+    concepts_dir = args.concepts_dir or f"{lecture_notes_dir}/Concepts"
+    report = ConceptGraphPublisher(repository=repo, vault_path=vault_path, lecture_notes_dir=lecture_notes_dir, concepts_dir=concepts_dir).publish(lecture_id=args.lecture_id, graph_run_pk=args.graph_run_pk)
+    print(f"graph_run_pk={report.graph_run_pk}")
+    print(f"lecture_id={report.lecture_id}")
+    print(f"concept_note_count={report.concept_note_count}")
+    print(f"concept_note_created_count={report.concept_note_created_count}")
+    print(f"concept_note_updated_count={report.concept_note_updated_count}")
+    print(f"lecture_version_number={report.lecture_version_number}")
+    print(f"lecture_output_path={report.lecture_output_path}")
+    print(f"lecture_reused={str(report.lecture_reused).lower()}")
+    print(f"lecture_anchor_path={report.anchor_output_path}")
+    print(f"lecture_anchor_created={str(report.anchor_created).lower()}")
+    print(f"lecture_anchor_updated={str(report.anchor_updated).lower()}")
+    return 0
 
 def cmd_list_canonical_transcripts(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
@@ -2340,6 +2435,32 @@ def build_parser() -> argparse.ArgumentParser:
     publish_note.add_argument("--vault-path", help="Override obsidian.vault_path for this publication")
     publish_note.add_argument("--lecture-notes-dir", help="Override the configured LectureVault notes directory")
     publish_note.set_defaults(func=cmd_publish_note)
+
+    build_graph = sub.add_parser(
+        "build-concept-graph",
+        help="Build/reuse a verified academic concept graph from one completed Stage 10.3 resolution run",
+    )
+    build_graph.add_argument("--lecture-id", required=True)
+    build_graph.add_argument("--resolution-run-pk", required=True)
+    build_graph.set_defaults(func=cmd_build_concept_graph)
+
+    list_concepts = sub.add_parser("list-concepts", help="List stable Stage 11.2 academic concept nodes")
+    list_concepts.set_defaults(func=cmd_list_concepts)
+
+    show_concept = sub.add_parser("show-concept", help="Show one stable concept node, mentions, and verified relations")
+    show_concept.add_argument("--concept-pk", required=True)
+    show_concept.set_defaults(func=cmd_show_concept)
+
+    publish_graph = sub.add_parser(
+        "publish-concept-graph",
+        help="Publish stable Concept Notes and a concept-linked Lecture Note into Obsidian",
+    )
+    publish_graph.add_argument("--lecture-id", required=True)
+    publish_graph.add_argument("--graph-run-pk", required=True)
+    publish_graph.add_argument("--vault-path")
+    publish_graph.add_argument("--lecture-notes-dir")
+    publish_graph.add_argument("--concepts-dir")
+    publish_graph.set_defaults(func=cmd_publish_concept_graph)
 
     list_canonical = sub.add_parser(
         "list-canonical-transcripts",
