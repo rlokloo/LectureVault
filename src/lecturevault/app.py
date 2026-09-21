@@ -46,9 +46,9 @@ from lecturevault.publication.concepts import ConceptGraphPublisher
 from lecturevault.knowledge_graph import ConceptGraphBuilder, OpenAIRelationExtractor
 from lecturevault.pipeline.orchestrator import (
     PIPELINE_STEPS,
-    DefaultPipelineExecutor,
     PipelineOrchestrator,
 )
+from lecturevault.pipeline.factory import create_default_pipeline_executor
 from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
 from lecturevault.recorder.markers import MarkerType
@@ -171,6 +171,39 @@ def cmd_gui(args: argparse.Namespace) -> int:
         courses=courses,
         repository=repo,
     )
+
+def cmd_review_console(args: argparse.Namespace) -> int:
+    # Opening the review UI is read-only with respect to the LectureVault DB/Vault.
+    # Schema initialization and course upserts remain explicit `lecturevault init` /
+    # pipeline responsibilities rather than a window-open side effect.
+    app_config = load_app_config(args.config)
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(app_config.paths.project_root / ".env", override=False)
+    except ImportError:
+        pass
+    if not app_config.paths.db_path.is_file():
+        raise FileNotFoundError(
+            f"LectureVault database does not exist: {app_config.paths.db_path}. Run `lecturevault init` first."
+        )
+    configure_logging(app_config)
+    repo = LectureVaultRepository(app_config.paths.db_path)
+    courses = tuple(load_courses_config(args.courses))
+    vault_path = Path(args.vault_path).expanduser() if args.vault_path else app_config.obsidian.vault_path
+    lecture_notes_dir = args.lecture_notes_dir or app_config.obsidian.lecture_notes_dir
+    concepts_dir = args.concepts_dir or f"{lecture_notes_dir}/Concepts"
+    from lecturevault.review_console.service import ReviewConsoleService
+    from lecturevault.review_console.window import run_review_console
+
+    service = ReviewConsoleService(
+        app_config=app_config,
+        course_configs=courses,
+        repository=repo,
+        vault_path=vault_path,
+        lecture_notes_dir=lecture_notes_dir,
+        concepts_dir=concepts_dir,
+    )
+    return run_review_console(service=service, initial_lecture_id=args.lecture_id)
 
 
 def _start_recording_service(args: argparse.Namespace):
@@ -1653,7 +1686,7 @@ def cmd_publish_concept_graph(args: argparse.Namespace) -> int:
     return 0
 
 def _pipeline_executor(app_config, repo, courses, *, lecture_id: str, vault_path, lecture_notes_dir: str, concepts_dir: str, no_publish: bool):
-    return DefaultPipelineExecutor(
+    return create_default_pipeline_executor(
         app_config=app_config,
         course_configs=tuple(courses),
         repository=repo,
@@ -2177,6 +2210,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Launch the LectureVault Recorder GUI with cumulative lecture-resource attachments",
     )
     gui.set_defaults(func=cmd_gui)
+
+    review_console = sub.add_parser(
+        "review-console",
+        help="Launch the Stage 12.2 Review Console for pipeline status, transcript review, and audio evidence",
+    )
+    review_console.add_argument("--lecture-id")
+    review_console.add_argument("--vault-path")
+    review_console.add_argument("--lecture-notes-dir")
+    review_console.add_argument("--concepts-dir")
+    review_console.set_defaults(func=cmd_review_console)
 
     record = sub.add_parser("record", help="Record audio for an existing lecture")
     record.add_argument("--lecture-id", required=True)

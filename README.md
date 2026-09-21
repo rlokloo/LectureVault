@@ -387,3 +387,31 @@ Use `--no-publish` to run through graph construction without writing to Obsidian
 The orchestrator reuses the existing processors' immutable artifacts rather than rewriting their cache/input-hash logic. Stage 3/4 reuse additionally validates preserved source identities so downstream runs do not silently accept a transcript whose recording or audio-processing manifest changed.
 
 See `APPLY_STAGE121.md` and `STAGE121_AUDIT.md`.
+
+## Stage 12.2.1 — Review Console Foundation
+
+Stage 12.2.1 adds a separate Review Console without changing the Recorder GUI:
+
+```bash
+lecturevault review-console
+```
+
+Open a specific lecture directly:
+
+```bash
+lecturevault review-console \
+  --lecture-id TSDA-2026F-20260910-L01
+```
+
+The foundation provides:
+
+- lecture selection and persisted pipeline-run history;
+- all 15 Stage 12.1 pipeline steps with status, reuse, attempts, provider calls, and output identity;
+- explicit Start Pipeline / Resume Pipeline actions on a background `QThread`;
+- current-detector transcript ambiguity review with candidate acceptance, custom resolution, and RAW-preserving rejection;
+- non-destructive master-audio playback and segment-range seeking;
+- an explicit warning that displayed audio ranges are chunk/segment provenance rather than exact sentence timestamps.
+
+Opening the Review Console is read-only with respect to the LectureVault database and Obsidian Vault. Database initialization remains an explicit prior operation (`lecturevault init` / normal pipeline setup). Review decisions and Start/Resume buttons are the only Stage 12.2.1 mutation paths.
+
+Verification review and side-effect-free publication preview remain Stage 12.2.2 and Stage 12.2.3 work respectively.

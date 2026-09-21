@@ -555,6 +555,17 @@ class LectureVaultRepository:
         finally:
             conn.close()
 
+    def list_lectures(self, *, newest_first: bool = False) -> list[Lecture]:
+        conn = open_connection(self.db_path)
+        try:
+            direction = "DESC" if newest_first else "ASC"
+            rows = conn.execute(
+                f"SELECT * FROM lectures ORDER BY lecture_date {direction}, lecture_sequence {direction}, lecture_id {direction}"
+            ).fetchall()
+            return [_row_to_lecture(row) for row in rows]
+        finally:
+            conn.close()
+
     def get_job(self, job_pk: str) -> Job | None:
         conn = open_connection(self.db_path)
         try:
