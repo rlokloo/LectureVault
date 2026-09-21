@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 
 SCHEMA_SQL = """
@@ -1038,6 +1038,47 @@ CREATE TABLE IF NOT EXISTS lecture_anchor_publications (
     UNIQUE(lecture_pk, vault_path, lecture_notes_dir, concepts_dir)
 );
 
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    pipeline_run_pk TEXT PRIMARY KEY,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    contract_version TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('STANDARD', 'NO_PUBLISH')),
+    status TEXT NOT NULL CHECK (status IN ('RUNNING', 'WAITING_FOR_REVIEW', 'BLOCKED', 'COMPLETED', 'COMPLETED_WITH_HELD_SECTIONS', 'FAILED', 'CANCELLED')),
+    vault_path TEXT,
+    lecture_notes_dir TEXT NOT NULL,
+    concepts_dir TEXT NOT NULL,
+    last_error_code TEXT,
+    last_error_message TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pipeline_step_runs (
+    pipeline_step_run_pk TEXT PRIMARY KEY,
+    pipeline_run_pk TEXT NOT NULL REFERENCES pipeline_runs(pipeline_run_pk) ON DELETE CASCADE,
+    step_name TEXT NOT NULL,
+    step_order INTEGER NOT NULL CHECK (step_order >= 0),
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'RUNNING', 'REUSED', 'COMPLETED', 'WAITING_FOR_REVIEW', 'BLOCKED', 'FAILED', 'SKIPPED')),
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    output_kind TEXT,
+    output_pk TEXT,
+    output_sha256 TEXT,
+    output_metadata_json TEXT NOT NULL DEFAULT '{}',
+    reused INTEGER NOT NULL DEFAULT 0 CHECK (reused IN (0, 1)),
+    provider_call_count INTEGER NOT NULL DEFAULT 0 CHECK (provider_call_count >= 0),
+    detail TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    completed_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(pipeline_run_pk, step_name),
+    UNIQUE(pipeline_run_pk, step_order)
+);
+
 CREATE TABLE IF NOT EXISTS evaluations (
     evaluation_pk TEXT PRIMARY KEY,
     lecture_pk TEXT REFERENCES lectures(lecture_pk) ON DELETE CASCADE,
@@ -1063,6 +1104,11 @@ CREATE TABLE IF NOT EXISTS cost_usage (
     pricing_version TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_lecture_created
+    ON pipeline_runs(lecture_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_pipeline_steps_run_order
+    ON pipeline_step_runs(pipeline_run_pk, step_order);
 
 CREATE INDEX IF NOT EXISTS idx_concept_graph_runs_lecture_created
     ON concept_graph_runs(lecture_pk, created_at);

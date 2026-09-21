@@ -44,6 +44,11 @@ from lecturevault.verification.resolution import (
 from lecturevault.publication.obsidian import ObsidianPublisher
 from lecturevault.publication.concepts import ConceptGraphPublisher
 from lecturevault.knowledge_graph import ConceptGraphBuilder, OpenAIRelationExtractor
+from lecturevault.pipeline.orchestrator import (
+    PIPELINE_STEPS,
+    DefaultPipelineExecutor,
+    PipelineOrchestrator,
+)
 from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
 from lecturevault.recorder.markers import MarkerType
@@ -1647,6 +1652,130 @@ def cmd_publish_concept_graph(args: argparse.Namespace) -> int:
     print(f"lecture_anchor_updated={str(report.anchor_updated).lower()}")
     return 0
 
+def _pipeline_executor(app_config, repo, courses, *, lecture_id: str, vault_path, lecture_notes_dir: str, concepts_dir: str, no_publish: bool):
+    return DefaultPipelineExecutor(
+        app_config=app_config,
+        course_configs=tuple(courses),
+        repository=repo,
+        lecture_id=lecture_id,
+        vault_path=vault_path,
+        lecture_notes_dir=lecture_notes_dir,
+        concepts_dir=concepts_dir,
+        no_publish=no_publish,
+    )
+
+
+def _print_pipeline_report(report) -> None:
+    print(f"pipeline_run_pk={report.run.pipeline_run_pk}")
+    print(f"pipeline_status={report.run.status}")
+    print(f"lecture_pk={report.run.lecture_pk}")
+    print(f"mode={report.run.mode}")
+    provider_calls = 0
+    for step in report.steps:
+        provider_calls += int(step.provider_call_count)
+        print(
+            f"step={step.step_order:02d}|name={step.step_name}|status={step.status}|"
+            f"attempts={step.attempt_count}|reused={str(bool(step.reused)).lower()}|"
+            f"provider_calls={step.provider_call_count}|output_kind={step.output_kind or ''}|"
+            f"output_pk={step.output_pk or ''}"
+        )
+        if step.detail:
+            print(f"step_detail={step.step_name}|{step.detail}")
+        if step.error_message:
+            print(f"step_error={step.step_name}|{step.error_code or ''}|{step.error_message}")
+    print(f"run_provider_call_count={provider_calls}")
+
+
+def cmd_run_pipeline(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    courses = load_courses_config(args.courses)
+    vault_path = Path(args.vault_path).expanduser() if args.vault_path else app_config.obsidian.vault_path
+    lecture_notes_dir = args.lecture_notes_dir or app_config.obsidian.lecture_notes_dir
+    concepts_dir = args.concepts_dir or f"{lecture_notes_dir}/Concepts"
+    no_publish = bool(args.no_publish)
+    if not no_publish and vault_path is None:
+        raise ValueError("Obsidian vault path is not configured; pass --vault-path or --no-publish")
+    executor = _pipeline_executor(
+        app_config, repo, courses,
+        lecture_id=args.lecture_id,
+        vault_path=vault_path,
+        lecture_notes_dir=lecture_notes_dir,
+        concepts_dir=concepts_dir,
+        no_publish=no_publish,
+    )
+    report = PipelineOrchestrator(repository=repo, executor=executor).start(
+        lecture_id=args.lecture_id,
+        vault_path=vault_path,
+        lecture_notes_dir=lecture_notes_dir,
+        concepts_dir=concepts_dir,
+        stop_after=args.stop_after,
+        mode="NO_PUBLISH" if no_publish else "STANDARD",
+    )
+    _print_pipeline_report(report)
+    return 0 if report.run.status not in {"FAILED", "BLOCKED"} else 2
+
+
+def _resolve_pipeline_run(repo, *, lecture_id: str, pipeline_run_pk: str | None):
+    lecture = repo.get_lecture(lecture_id)
+    if lecture is None:
+        raise KeyError(f"Lecture not found: {lecture_id}")
+    if pipeline_run_pk:
+        run = repo.get_pipeline_run(pipeline_run_pk)
+        if run is None or run.lecture_pk != lecture.lecture_pk:
+            raise KeyError(f"Pipeline run not found for lecture {lecture_id}: {pipeline_run_pk}")
+        return lecture, run
+    run = repo.get_latest_resumable_pipeline_run(lecture.lecture_pk)
+    if run is None:
+        runs = repo.list_pipeline_runs(lecture_pk=lecture.lecture_pk)
+        if not runs:
+            raise RuntimeError(f"No pipeline run exists for lecture: {lecture_id}")
+        run = runs[-1]
+    return lecture, run
+
+
+def cmd_resume_pipeline(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    courses = load_courses_config(args.courses)
+    lecture, run = _resolve_pipeline_run(repo, lecture_id=args.lecture_id, pipeline_run_pk=args.pipeline_run_pk)
+    executor = _pipeline_executor(
+        app_config, repo, courses,
+        lecture_id=lecture.lecture_id,
+        vault_path=Path(run.vault_path) if run.vault_path else None,
+        lecture_notes_dir=run.lecture_notes_dir,
+        concepts_dir=run.concepts_dir,
+        no_publish=run.mode == "NO_PUBLISH",
+    )
+    report = PipelineOrchestrator(repository=repo, executor=executor).resume(
+        pipeline_run_pk=run.pipeline_run_pk,
+        stop_after=args.stop_after,
+    )
+    _print_pipeline_report(report)
+    return 0 if report.run.status not in {"FAILED", "BLOCKED"} else 2
+
+
+def cmd_show_pipeline(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    lecture = repo.get_lecture(args.lecture_id)
+    if lecture is None:
+        raise KeyError(f"Lecture not found: {args.lecture_id}")
+    if args.pipeline_run_pk:
+        run = repo.get_pipeline_run(args.pipeline_run_pk)
+        if run is None or run.lecture_pk != lecture.lecture_pk:
+            raise KeyError(f"Pipeline run not found for lecture {args.lecture_id}: {args.pipeline_run_pk}")
+    else:
+        runs = repo.list_pipeline_runs(lecture_pk=lecture.lecture_pk)
+        if not runs:
+            print(f"lecture_id={args.lecture_id}")
+            print("pipeline_run=None")
+            return 0
+        run = runs[-1]
+    steps = tuple(repo.list_pipeline_step_runs(run.pipeline_run_pk))
+    from lecturevault.pipeline.orchestrator import PipelineReport
+    print(f"lecture_id={args.lecture_id}")
+    _print_pipeline_report(PipelineReport(run=run, steps=steps))
+    return 0
+
+
 def cmd_list_canonical_transcripts(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -2461,6 +2590,35 @@ def build_parser() -> argparse.ArgumentParser:
     publish_graph.add_argument("--lecture-notes-dir")
     publish_graph.add_argument("--concepts-dir")
     publish_graph.set_defaults(func=cmd_publish_concept_graph)
+
+    run_pipeline = sub.add_parser(
+        "run-pipeline",
+        help="Run a resumable Stage 12.1 artifact-aware lecture pipeline",
+    )
+    run_pipeline.add_argument("--lecture-id", required=True)
+    run_pipeline.add_argument("--vault-path")
+    run_pipeline.add_argument("--lecture-notes-dir")
+    run_pipeline.add_argument("--concepts-dir")
+    run_pipeline.add_argument("--no-publish", action="store_true")
+    run_pipeline.add_argument("--stop-after", choices=PIPELINE_STEPS)
+    run_pipeline.set_defaults(func=cmd_run_pipeline)
+
+    resume_pipeline = sub.add_parser(
+        "resume-pipeline",
+        help="Resume the latest interrupted/review-blocked Stage 12.1 run",
+    )
+    resume_pipeline.add_argument("--lecture-id", required=True)
+    resume_pipeline.add_argument("--pipeline-run-pk")
+    resume_pipeline.add_argument("--stop-after", choices=PIPELINE_STEPS)
+    resume_pipeline.set_defaults(func=cmd_resume_pipeline)
+
+    show_pipeline = sub.add_parser(
+        "show-pipeline",
+        help="Show persisted Stage 12.1 run/step status and artifact identities",
+    )
+    show_pipeline.add_argument("--lecture-id", required=True)
+    show_pipeline.add_argument("--pipeline-run-pk")
+    show_pipeline.set_defaults(func=cmd_show_pipeline)
 
     list_canonical = sub.add_parser(
         "list-canonical-transcripts",

@@ -79,6 +79,8 @@ from .models import (
     ConceptNotePublication,
     ConceptGraphProjectionSelection,
     LectureAnchorPublication,
+    PipelineRun,
+    PipelineStepRun,
 )
 
 
@@ -126,6 +128,14 @@ def _row_to_concept_graph_projection_selection(row: sqlite3.Row) -> ConceptGraph
 
 def _row_to_lecture_anchor_publication(row: sqlite3.Row) -> LectureAnchorPublication:
     return LectureAnchorPublication(**dict(row))
+
+def _row_to_pipeline_run(row: sqlite3.Row) -> PipelineRun:
+    return PipelineRun(**dict(row))
+
+
+def _row_to_pipeline_step_run(row: sqlite3.Row) -> PipelineStepRun:
+    return PipelineStepRun(**dict(row))
+
 
 def _row_to_course(row: sqlite3.Row) -> Course:
     return Course(**dict(row))
@@ -3142,6 +3152,36 @@ class LectureVaultRepository:
         finally:
             conn.close()
 
+    def list_claim_extraction_runs(
+        self,
+        *,
+        lecture_pk: str,
+        canonical_pk: str | None = None,
+    ) -> list[ClaimExtractionRun]:
+        conn = open_connection(self.db_path)
+        try:
+            if canonical_pk is None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM claim_extraction_runs
+                    WHERE lecture_pk = ?
+                    ORDER BY created_at, run_pk
+                    """,
+                    (lecture_pk,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM claim_extraction_runs
+                    WHERE lecture_pk = ? AND canonical_pk = ?
+                    ORDER BY created_at, run_pk
+                    """,
+                    (lecture_pk, canonical_pk),
+                ).fetchall()
+            return [_row_to_claim_extraction_run(row) for row in rows]
+        finally:
+            conn.close()
+
     def finalize_claim_extraction_run(
         self,
         *,
@@ -5911,3 +5951,185 @@ class LectureVaultRepository:
                 )
                 row = conn.execute("SELECT * FROM lecture_anchor_publications WHERE lecture_anchor_publication_pk=?", (row["lecture_anchor_publication_pk"],)).fetchone()
             return _row_to_lecture_anchor_publication(row)
+
+    def create_pipeline_run(
+        self,
+        *,
+        lecture_pk: str,
+        contract_version: str,
+        mode: str,
+        vault_path: str | Path | None,
+        lecture_notes_dir: str,
+        concepts_dir: str,
+    ) -> PipelineRun:
+        if mode not in {"STANDARD", "NO_PUBLISH"}:
+            raise ValueError(f"Unsupported pipeline mode: {mode}")
+        now = utc_now_iso()
+        pk = new_pk("pipelinerun")
+        vault = None if vault_path is None else str(Path(vault_path).resolve())
+        with transaction(self.db_path) as conn:
+            lecture = conn.execute("SELECT lecture_pk FROM lectures WHERE lecture_pk=?", (lecture_pk,)).fetchone()
+            if lecture is None:
+                raise KeyError(f"Lecture not found: {lecture_pk}")
+            conn.execute(
+                """INSERT INTO pipeline_runs(
+                    pipeline_run_pk, lecture_pk, contract_version, mode, status, vault_path,
+                    lecture_notes_dir, concepts_dir, last_error_code, last_error_message,
+                    created_at, started_at, completed_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'RUNNING', ?, ?, ?, NULL, NULL, ?, ?, NULL, ?)""",
+                (pk, lecture_pk, contract_version, mode, vault, lecture_notes_dir, concepts_dir, now, now, now),
+            )
+            row = conn.execute("SELECT * FROM pipeline_runs WHERE pipeline_run_pk=?", (pk,)).fetchone()
+        return _row_to_pipeline_run(row)
+
+    def get_pipeline_run(self, pipeline_run_pk: str) -> PipelineRun | None:
+        with open_connection(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM pipeline_runs WHERE pipeline_run_pk=?", (pipeline_run_pk,)).fetchone()
+            return None if row is None else _row_to_pipeline_run(row)
+
+    def list_pipeline_runs(self, *, lecture_pk: str | None = None) -> list[PipelineRun]:
+        with open_connection(self.db_path) as conn:
+            if lecture_pk is None:
+                rows = conn.execute(
+                    "SELECT * FROM pipeline_runs ORDER BY created_at, pipeline_run_pk"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM pipeline_runs WHERE lecture_pk=? ORDER BY created_at, pipeline_run_pk",
+                    (lecture_pk,),
+                ).fetchall()
+            return [_row_to_pipeline_run(row) for row in rows]
+
+    def get_latest_resumable_pipeline_run(self, lecture_pk: str) -> PipelineRun | None:
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                """SELECT * FROM pipeline_runs
+                   WHERE lecture_pk=? AND status IN ('RUNNING', 'WAITING_FOR_REVIEW', 'BLOCKED', 'FAILED')
+                   ORDER BY created_at DESC, pipeline_run_pk DESC LIMIT 1""",
+                (lecture_pk,),
+            ).fetchone()
+            return None if row is None else _row_to_pipeline_run(row)
+
+    def update_pipeline_run_status(
+        self,
+        pipeline_run_pk: str,
+        *,
+        status: str,
+        last_error_code: str | None = None,
+        last_error_message: str | None = None,
+        completed: bool = False,
+    ) -> PipelineRun:
+        allowed = {
+            "RUNNING", "WAITING_FOR_REVIEW", "BLOCKED", "COMPLETED",
+            "COMPLETED_WITH_HELD_SECTIONS", "FAILED", "CANCELLED",
+        }
+        if status not in allowed:
+            raise ValueError(f"Unsupported pipeline run status: {status}")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM pipeline_runs WHERE pipeline_run_pk=?", (pipeline_run_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Pipeline run not found: {pipeline_run_pk}")
+            completed_at = now if completed or status in {"COMPLETED", "COMPLETED_WITH_HELD_SECTIONS", "CANCELLED"} else row["completed_at"]
+            conn.execute(
+                """UPDATE pipeline_runs
+                   SET status=?, last_error_code=?, last_error_message=?, completed_at=?, updated_at=?
+                   WHERE pipeline_run_pk=?""",
+                (status, last_error_code, last_error_message, completed_at, now, pipeline_run_pk),
+            )
+            row = conn.execute("SELECT * FROM pipeline_runs WHERE pipeline_run_pk=?", (pipeline_run_pk,)).fetchone()
+        return _row_to_pipeline_run(row)
+
+    def initialize_pipeline_steps(self, pipeline_run_pk: str, step_names) -> list[PipelineStepRun]:
+        now = utc_now_iso()
+        names = tuple(step_names)
+        if len(names) != len(set(names)):
+            raise ValueError("Pipeline step names must be unique")
+        with transaction(self.db_path) as conn:
+            run = conn.execute("SELECT pipeline_run_pk FROM pipeline_runs WHERE pipeline_run_pk=?", (pipeline_run_pk,)).fetchone()
+            if run is None:
+                raise KeyError(f"Pipeline run not found: {pipeline_run_pk}")
+            for order, name in enumerate(names):
+                existing = conn.execute(
+                    "SELECT pipeline_step_run_pk FROM pipeline_step_runs WHERE pipeline_run_pk=? AND step_name=?",
+                    (pipeline_run_pk, name),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        """INSERT INTO pipeline_step_runs(
+                            pipeline_step_run_pk, pipeline_run_pk, step_name, step_order, status,
+                            attempt_count, output_kind, output_pk, output_sha256, output_metadata_json,
+                            reused, provider_call_count, detail, error_code, error_message,
+                            created_at, started_at, completed_at, updated_at
+                        ) VALUES (?, ?, ?, ?, 'PENDING', 0, NULL, NULL, NULL, '{}', 0, 0, NULL, NULL, NULL, ?, NULL, NULL, ?)""",
+                        (new_pk("pipelinestep"), pipeline_run_pk, name, order, now, now),
+                    )
+            rows = conn.execute(
+                "SELECT * FROM pipeline_step_runs WHERE pipeline_run_pk=? ORDER BY step_order",
+                (pipeline_run_pk,),
+            ).fetchall()
+        return [_row_to_pipeline_step_run(row) for row in rows]
+
+    def list_pipeline_step_runs(self, pipeline_run_pk: str) -> list[PipelineStepRun]:
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM pipeline_step_runs WHERE pipeline_run_pk=? ORDER BY step_order",
+                (pipeline_run_pk,),
+            ).fetchall()
+            return [_row_to_pipeline_step_run(row) for row in rows]
+
+    def start_pipeline_step(self, pipeline_step_run_pk: str) -> PipelineStepRun:
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM pipeline_step_runs WHERE pipeline_step_run_pk=?", (pipeline_step_run_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Pipeline step not found: {pipeline_step_run_pk}")
+            if row["status"] in {"COMPLETED", "REUSED", "SKIPPED"}:
+                return _row_to_pipeline_step_run(row)
+            conn.execute(
+                """UPDATE pipeline_step_runs
+                   SET status='RUNNING', attempt_count=attempt_count+1, started_at=?, completed_at=NULL,
+                       error_code=NULL, error_message=NULL, updated_at=?
+                   WHERE pipeline_step_run_pk=?""",
+                (now, now, pipeline_step_run_pk),
+            )
+            row = conn.execute("SELECT * FROM pipeline_step_runs WHERE pipeline_step_run_pk=?", (pipeline_step_run_pk,)).fetchone()
+        return _row_to_pipeline_step_run(row)
+
+    def finish_pipeline_step(
+        self,
+        pipeline_step_run_pk: str,
+        *,
+        status: str,
+        output_kind: str | None = None,
+        output_pk: str | None = None,
+        output_sha256: str | None = None,
+        output_metadata_json: str = "{}",
+        reused: bool = False,
+        provider_call_count: int = 0,
+        detail: str | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> PipelineStepRun:
+        allowed = {"REUSED", "COMPLETED", "WAITING_FOR_REVIEW", "BLOCKED", "FAILED", "SKIPPED"}
+        if status not in allowed:
+            raise ValueError(f"Unsupported pipeline step terminal status: {status}")
+        if provider_call_count < 0:
+            raise ValueError("provider_call_count must be non-negative")
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM pipeline_step_runs WHERE pipeline_step_run_pk=?", (pipeline_step_run_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Pipeline step not found: {pipeline_step_run_pk}")
+            conn.execute(
+                """UPDATE pipeline_step_runs
+                   SET status=?, output_kind=?, output_pk=?, output_sha256=?, output_metadata_json=?,
+                       reused=?, provider_call_count=?, detail=?, error_code=?, error_message=?,
+                       completed_at=?, updated_at=?
+                   WHERE pipeline_step_run_pk=?""",
+                (status, output_kind, output_pk, output_sha256, output_metadata_json,
+                 1 if reused else 0, provider_call_count, detail, error_code, error_message,
+                 now, now, pipeline_step_run_pk),
+            )
+            row = conn.execute("SELECT * FROM pipeline_step_runs WHERE pipeline_step_run_pk=?", (pipeline_step_run_pk,)).fetchone()
+        return _row_to_pipeline_step_run(row)

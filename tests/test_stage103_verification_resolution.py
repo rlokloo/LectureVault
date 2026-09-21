@@ -101,10 +101,10 @@ def _reverifier(tmp_path, repo, backend):
 
 def test_stage103_schema_v13_and_resolution_tables(tmp_path: Path):
     repo, *_ = _completed_note_fixture(tmp_path)
-    assert SCHEMA_VERSION == 17
+    assert SCHEMA_VERSION == 18
     conn = sqlite3.connect(repo.db_path)
     try:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "17"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "18"
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {
             "verification_resolution_runs",

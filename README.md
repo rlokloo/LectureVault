@@ -365,3 +365,25 @@ Commands:
 - `lecturevault list-concepts`
 - `lecturevault show-concept --concept-pk ...`
 - `lecturevault publish-concept-graph --lecture-id ... --graph-run-pk ... --vault-path ...`
+
+## Stage 12.1 — Resumable E2E Orchestrator
+
+Stage 12.1 adds an artifact-aware orchestration layer without replacing the existing immutable stage processors or the legacy coarse-grained `jobs.state` lifecycle. Each explicit pipeline invocation creates a persistent `pipeline_run`; each stage is tracked in `pipeline_step_runs` with its output identity, reuse flag, provider-call count, review/block status, and failure details. `resume-pipeline` continues the same run from the first non-completed step.
+
+```bash
+lecturevault run-pipeline \
+  --lecture-id TSDA-2026F-20260910-L01 \
+  --vault-path "/path/to/ObsidianVault"
+
+lecturevault show-pipeline \
+  --lecture-id TSDA-2026F-20260910-L01
+
+lecturevault resume-pipeline \
+  --lecture-id TSDA-2026F-20260910-L01
+```
+
+Use `--no-publish` to run through graph construction without writing to Obsidian, and `--stop-after <STEP>` for controlled acceptance/debug runs. Human ambiguity review and unresolved Stage 10.3 verification proposals produce `WAITING_FOR_REVIEW`; `READY_WITH_HELD_SECTIONS` is a non-failure terminal outcome and continues through publication/graph projection, while a full final `HOLD` blocks publication.
+
+The orchestrator reuses the existing processors' immutable artifacts rather than rewriting their cache/input-hash logic. Stage 3/4 reuse additionally validates preserved source identities so downstream runs do not silently accept a transcript whose recording or audio-processing manifest changed.
+
+See `APPLY_STAGE121.md` and `STAGE121_AUDIT.md`.

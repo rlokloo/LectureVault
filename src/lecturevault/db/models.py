@@ -921,3 +921,43 @@ class LectureAnchorPublication:
     status: str
     created_at: str
     updated_at: str
+
+@dataclass(frozen=True)
+class PipelineRun:
+    pipeline_run_pk: str
+    lecture_pk: str
+    contract_version: str
+    mode: str
+    status: str
+    vault_path: str | None
+    lecture_notes_dir: str
+    concepts_dir: str
+    last_error_code: str | None
+    last_error_message: str | None
+    created_at: str
+    started_at: str
+    completed_at: str | None
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class PipelineStepRun:
+    pipeline_step_run_pk: str
+    pipeline_run_pk: str
+    step_name: str
+    step_order: int
+    status: str
+    attempt_count: int
+    output_kind: str | None
+    output_pk: str | None
+    output_sha256: str | None
+    output_metadata_json: str
+    reused: int
+    provider_call_count: int
+    detail: str | None
+    error_code: str | None
+    error_message: str | None
+    created_at: str
+    started_at: str | None
+    completed_at: str | None
+    updated_at: str
