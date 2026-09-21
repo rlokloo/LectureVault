@@ -415,3 +415,7 @@ The foundation provides:
 Opening the Review Console is read-only with respect to the LectureVault database and Obsidian Vault. Database initialization remains an explicit prior operation (`lecturevault init` / normal pipeline setup). Review decisions and Start/Resume buttons are the only Stage 12.2.1 mutation paths.
 
 Verification review and side-effect-free publication preview remain Stage 12.2.2 and Stage 12.2.3 work respectively.
+
+### Stage 12.2.2 Verification Review
+
+`lecturevault review-console` now exposes Stage 10 verification/resolution data in the Verification tab. It distinguishes source and targeted verification, renders grounded lecture/resource evidence, can play independent claim evidence spans, and applies only the resolution-overlay actions allowed for each verification dimension. Completed or ready-for-reverification resolution runs are read-only. Viewing the tab is side-effect free.

@@ -18,8 +18,6 @@ class LectureListItem:
     has_recording: bool
 
 
-
-
 @dataclass(frozen=True)
 class LectureAudioSource:
     audio_path: str
@@ -59,3 +57,74 @@ class PipelineActionResult:
     pipeline_run_pk: str
     status: str
     provider_call_count: int
+
+
+@dataclass(frozen=True)
+class VerificationAudioSpan:
+    evidence_pk: str
+    segment_id: str | None
+    start_sec: float
+    end_sec: float
+    excerpt: str
+    audio_path: str | None
+
+
+@dataclass(frozen=True)
+class VerificationEvidenceItem:
+    evidence_pk: str
+    evidence_role: str
+    source_type: str
+    title: str
+    text: str
+    locator: str | None
+    audio_spans: tuple[VerificationAudioSpan, ...]
+
+
+@dataclass(frozen=True)
+class SupportingClaimChoice:
+    claim_pk: str
+    claim_id: str
+    claim_text: str
+
+
+@dataclass(frozen=True)
+class VerificationReviewItem:
+    result_pk: str
+    resolution_pk: str | None
+    section_pk: str | None
+    section_name_en: str
+    section_name_ko: str
+    target_type: str
+    target_pk: str
+    dimension: str
+    verdict: str
+    severity: str
+    verification_basis: str
+    rationale: str
+    action: str | None
+    approval_state: str | None
+    requires_human: bool
+    resolution_rationale: str | None
+    allowed_actions: tuple[str, ...]
+    editable: bool
+    evidence: tuple[VerificationEvidenceItem, ...]
+    supporting_claim_choices: tuple[SupportingClaimChoice, ...]
+    replacement_text: str | None
+    replacement_text_ko: str | None
+    replacement_supporting_claim_pks: tuple[str, ...]
+    omit_flag: bool
+
+
+@dataclass(frozen=True)
+class VerificationReviewSnapshot:
+    source_verification_run_pk: str | None
+    resolution_run_pk: str | None
+    resolution_status: str | None
+    final_status: str | None
+    targeted_verification_run_pk: str | None
+    source_note_run_pk: str | None
+    items: tuple[VerificationReviewItem, ...]
+
+    @property
+    def read_only(self) -> bool:
+        return self.resolution_status in {"READY_FOR_REVERIFY", "COMPLETED"}

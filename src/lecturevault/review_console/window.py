@@ -58,6 +58,8 @@ class ReviewConsoleWindow(QMainWindow):
         self.initial_lecture_id = initial_lecture_id
         self._worker: ActionThread | None = None
         self._ambiguities = ()
+        self._verification_items = ()
+        self._verification_snapshot = None
         self.setWindowTitle("LectureVault Review Console")
         self.resize(1180, 760)
         self._build_ui()
@@ -104,7 +106,7 @@ class ReviewConsoleWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._pipeline_tab(), "Pipeline")
         self.tabs.addTab(self._transcript_tab(), "Transcript Review")
-        self.tabs.addTab(self._placeholder("Verification review is implemented in Stage 12.2.2."), "Verification")
+        self.tabs.addTab(self._verification_tab(), "Verification")
         self.tabs.addTab(self._placeholder("Side-effect-free publication preview is implemented in Stage 12.2.3."), "Preview")
         layout.addWidget(self.tabs, 1)
 
@@ -167,6 +169,84 @@ class ReviewConsoleWindow(QMainWindow):
         layout.addWidget(splitter)
         return widget
 
+    def _verification_tab(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        header = QHBoxLayout()
+        self.verification_source = QLabel("Source verification: —")
+        self.verification_resolution = QLabel("Resolution: —")
+        self.verification_final = QLabel("Final verification/status: —")
+        header.addWidget(self.verification_source)
+        header.addWidget(self.verification_resolution)
+        header.addWidget(self.verification_final)
+        header.addStretch(1)
+        layout.addLayout(header)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.verification_list = QListWidget()
+        self.verification_list.currentRowChanged.connect(self._verification_changed)
+        splitter.addWidget(self.verification_list)
+
+        details = QWidget()
+        detail_layout = QVBoxLayout(details)
+        self.verification_title = QLabel("No verification review item")
+        self.verification_title.setWordWrap(True)
+        self.verification_rationale = QTextEdit()
+        self.verification_rationale.setReadOnly(True)
+        self.verification_rationale.setMaximumHeight(120)
+        detail_layout.addWidget(self.verification_title)
+        detail_layout.addWidget(self.verification_rationale)
+
+        detail_layout.addWidget(QLabel("Evidence"))
+        self.verification_evidence_list = QListWidget()
+        self.verification_evidence_list.currentRowChanged.connect(self._verification_evidence_changed)
+        self.verification_evidence_text = QTextEdit()
+        self.verification_evidence_text.setReadOnly(True)
+        self.verification_evidence_text.setMaximumHeight(120)
+        self.verification_audio_combo = QComboBox()
+        self.play_verification_evidence_button = QPushButton("▶ Play Evidence")
+        self.play_verification_evidence_button.clicked.connect(self._play_verification_evidence)
+        audio_row = QHBoxLayout()
+        audio_row.addWidget(self.verification_audio_combo, 1)
+        audio_row.addWidget(self.play_verification_evidence_button)
+        detail_layout.addWidget(self.verification_evidence_list)
+        detail_layout.addWidget(self.verification_evidence_text)
+        detail_layout.addLayout(audio_row)
+
+        resolution_form = QFormLayout()
+        self.verification_action_combo = QComboBox()
+        self.verification_action_combo.currentIndexChanged.connect(self._verification_action_changed)
+        self.verification_replacement_en = QTextEdit()
+        self.verification_replacement_en.setMaximumHeight(72)
+        self.verification_replacement_ko = QTextEdit()
+        self.verification_replacement_ko.setMaximumHeight(72)
+        self.verification_supporting_claims = QListWidget()
+        self.verification_supporting_claims.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
+        self.verification_supporting_claims.setMaximumHeight(100)
+        resolution_form.addRow("Action", self.verification_action_combo)
+        resolution_form.addRow("Replacement / revised text", self.verification_replacement_en)
+        resolution_form.addRow("Korean replacement", self.verification_replacement_ko)
+        resolution_form.addRow("Supporting claims", self.verification_supporting_claims)
+        detail_layout.addLayout(resolution_form)
+
+        decision_row = QHBoxLayout()
+        self.apply_verification_button = QPushButton("Apply Decision")
+        self.apply_verification_button.clicked.connect(self._apply_verification_resolution)
+        self.reject_verification_button = QPushButton("Reject Proposal")
+        self.reject_verification_button.clicked.connect(self._reject_verification_resolution)
+        self.verification_readonly = QLabel("")
+        self.verification_readonly.setWordWrap(True)
+        decision_row.addWidget(self.apply_verification_button)
+        decision_row.addWidget(self.reject_verification_button)
+        decision_row.addWidget(self.verification_readonly, 1)
+        detail_layout.addLayout(decision_row)
+
+        splitter.addWidget(details)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 2)
+        layout.addWidget(splitter)
+        return widget
+
     @staticmethod
     def _placeholder(text: str) -> QWidget:
         widget = QWidget()
@@ -210,6 +290,7 @@ class ReviewConsoleWindow(QMainWindow):
             return
         self._refresh_runs(lecture_id)
         self._refresh_ambiguities(lecture_id)
+        self._refresh_verification(lecture_id, self.current_run_pk())
         self._refresh_audio(lecture_id)
 
     def _refresh_audio(self, lecture_id: str) -> None:
@@ -255,6 +336,7 @@ class ReviewConsoleWindow(QMainWindow):
             snapshot = self.service.pipeline_snapshot(lecture_id, run_pk)
             if snapshot is not None:
                 self._render_pipeline(snapshot)
+                self._refresh_verification(lecture_id, run_pk)
 
     def _render_pipeline(self, snapshot) -> None:
         by_name = {item.step_name: item for item in snapshot.steps}
@@ -377,6 +459,191 @@ class ReviewConsoleWindow(QMainWindow):
             return
         try:
             self.audio_player.play_range(item.audio_path, item.start_sec, item.end_sec)
+        except Exception as exc:
+            self._show_error(str(exc))
+
+    def _refresh_verification(self, lecture_id: str, run_pk: str | None) -> None:
+        try:
+            snapshot = self.service.verification_review(lecture_id, run_pk)
+        except Exception as exc:
+            self._clear_verification()
+            self.verification_title.setText(f"Verification unavailable: {exc}")
+            return
+        self._verification_snapshot = snapshot
+        self._verification_items = snapshot.items
+        self.verification_source.setText(f"Source verification: {snapshot.source_verification_run_pk or '—'}")
+        resolution_text = snapshot.resolution_run_pk or "—"
+        if snapshot.resolution_status:
+            resolution_text += f" [{snapshot.resolution_status}]"
+        self.verification_resolution.setText(f"Resolution: {resolution_text}")
+        final_text = snapshot.targeted_verification_run_pk or "—"
+        if snapshot.final_status:
+            final_text += f" / {snapshot.final_status}"
+        self.verification_final.setText(f"Final verification/status: {final_text}")
+        self.verification_list.blockSignals(True)
+        self.verification_list.clear()
+        for item in snapshot.items:
+            action = item.action or "NO_RESOLUTION"
+            state = item.approval_state or "—"
+            label = f"{item.section_name_en} · {item.dimension} · {item.verdict} · {action} · {state}"
+            row = QListWidgetItem(label)
+            row.setData(Qt.ItemDataRole.UserRole, item.result_pk)
+            self.verification_list.addItem(row)
+        self.verification_list.blockSignals(False)
+        if snapshot.items:
+            self.verification_list.setCurrentRow(0)
+        else:
+            self._clear_verification_details()
+
+    def _clear_verification(self) -> None:
+        self._verification_snapshot = None
+        self._verification_items = ()
+        self.verification_source.setText("Source verification: —")
+        self.verification_resolution.setText("Resolution: —")
+        self.verification_final.setText("Final verification/status: —")
+        self.verification_list.clear()
+        self._clear_verification_details()
+
+    def _clear_verification_details(self) -> None:
+        self.verification_title.setText("No verification review item")
+        self.verification_rationale.clear()
+        self.verification_evidence_list.clear()
+        self.verification_evidence_text.clear()
+        self.verification_audio_combo.clear()
+        self.verification_action_combo.clear()
+        self.verification_replacement_en.clear()
+        self.verification_replacement_ko.clear()
+        self.verification_supporting_claims.clear()
+        self.apply_verification_button.setEnabled(False)
+        self.reject_verification_button.setEnabled(False)
+        self.play_verification_evidence_button.setEnabled(False)
+        self.verification_readonly.setText("")
+
+    def _selected_verification(self):
+        row = self.verification_list.currentRow()
+        if row < 0 or row >= len(self._verification_items):
+            return None
+        return self._verification_items[row]
+
+    def _verification_changed(self, _row: int) -> None:
+        item = self._selected_verification()
+        if item is None:
+            self._clear_verification_details()
+            return
+        section = item.section_name_en
+        if item.section_name_ko:
+            section += f" · {item.section_name_ko}"
+        self.verification_title.setText(
+            f"{section}\n{item.dimension} · {item.verdict} · severity={item.severity} · basis={item.verification_basis}"
+        )
+        resolution = ""
+        if item.action:
+            resolution = f"\n\nResolution: {item.action} · {item.approval_state or '—'}\n{item.resolution_rationale or ''}"
+        self.verification_rationale.setPlainText(item.rationale + resolution)
+        self.verification_evidence_list.blockSignals(True)
+        self.verification_evidence_list.clear()
+        for evidence in item.evidence:
+            self.verification_evidence_list.addItem(
+                f"{evidence.evidence_role} · {evidence.title}"
+            )
+        self.verification_evidence_list.blockSignals(False)
+        self.verification_action_combo.blockSignals(True)
+        self.verification_action_combo.clear()
+        for action in item.allowed_actions:
+            self.verification_action_combo.addItem(action, action)
+        if item.action in item.allowed_actions:
+            self.verification_action_combo.setCurrentIndex(item.allowed_actions.index(item.action))
+        self.verification_action_combo.blockSignals(False)
+        self.verification_replacement_en.setPlainText(item.replacement_text or "")
+        self.verification_replacement_ko.setPlainText(item.replacement_text_ko or "")
+        self.verification_supporting_claims.clear()
+        selected = set(item.replacement_supporting_claim_pks)
+        for choice in item.supporting_claim_choices:
+            row = QListWidgetItem(f"{choice.claim_id} · {choice.claim_text}")
+            row.setData(Qt.ItemDataRole.UserRole, choice.claim_pk)
+            self.verification_supporting_claims.addItem(row)
+            if choice.claim_pk in selected:
+                row.setSelected(True)
+        self.apply_verification_button.setEnabled(bool(item.editable and item.resolution_pk))
+        self.reject_verification_button.setEnabled(bool(item.editable and item.resolution_pk))
+        self.verification_action_combo.setEnabled(bool(item.editable))
+        self.verification_readonly.setText(
+            "" if item.editable else "Read-only: resolution run is READY_FOR_REVERIFY/COMPLETED or no editable proposal exists."
+        )
+        self._verification_action_changed(self.verification_action_combo.currentIndex())
+        if item.evidence:
+            self.verification_evidence_list.setCurrentRow(0)
+        else:
+            self._verification_evidence_changed(-1)
+
+    def _verification_action_changed(self, _index: int) -> None:
+        item = self._selected_verification()
+        action = self.verification_action_combo.currentData()
+        editable = bool(item and item.editable)
+        self.verification_replacement_en.setEnabled(editable and action in {"REWRITE_SUMMARY_TO_EVIDENCE", "REVISE_CLAIM_TO_EVIDENCE"})
+        self.verification_replacement_ko.setEnabled(editable and action == "REWRITE_SUMMARY_TO_EVIDENCE")
+        self.verification_supporting_claims.setEnabled(editable and action == "ADD_SUPPORTING_CLAIM")
+
+    def _verification_evidence_changed(self, row: int) -> None:
+        item = self._selected_verification()
+        if item is None or row < 0 or row >= len(item.evidence):
+            self.verification_evidence_text.clear()
+            self.verification_audio_combo.clear()
+            self.play_verification_evidence_button.setEnabled(False)
+            return
+        evidence = item.evidence[row]
+        locator = f"\nLocator: {evidence.locator}" if evidence.locator else ""
+        self.verification_evidence_text.setPlainText(
+            f"Source: {evidence.source_type}\nRole: {evidence.evidence_role}{locator}\n\n{evidence.text}"
+        )
+        self.verification_audio_combo.clear()
+        for span in evidence.audio_spans:
+            label = f"{span.segment_id or 'segment'} · {span.start_sec:.3f}s–{span.end_sec:.3f}s · {span.excerpt}"
+            self.verification_audio_combo.addItem(label, span)
+        self.play_verification_evidence_button.setEnabled(bool(evidence.audio_spans))
+
+    def _play_verification_evidence(self) -> None:
+        span = self.verification_audio_combo.currentData()
+        if span is None or not span.audio_path:
+            return
+        try:
+            self.audio_player.play_range(span.audio_path, span.start_sec, span.end_sec)
+        except Exception as exc:
+            self._show_error(str(exc))
+
+    def _apply_verification_resolution(self) -> None:
+        item = self._selected_verification()
+        if item is None or not item.resolution_pk or not item.editable:
+            return
+        action = self.verification_action_combo.currentData()
+        if not action:
+            self._show_error("No resolution action is available for this verification dimension")
+            return
+        claims = tuple(
+            str(row.data(Qt.ItemDataRole.UserRole))
+            for row in self.verification_supporting_claims.selectedItems()
+        )
+        try:
+            self.service.apply_verification_resolution(
+                resolution_pk=item.resolution_pk,
+                action=str(action),
+                replacement_text=self.verification_replacement_en.toPlainText(),
+                replacement_text_ko=self.verification_replacement_ko.toPlainText(),
+                replacement_supporting_claim_pks=claims,
+            )
+            self.action_status.setText(f"Verification decision applied: {action}")
+            self.refresh_current()
+        except Exception as exc:
+            self._show_error(str(exc))
+
+    def _reject_verification_resolution(self) -> None:
+        item = self._selected_verification()
+        if item is None or not item.resolution_pk or not item.editable:
+            return
+        try:
+            self.service.reject_verification_resolution(resolution_pk=item.resolution_pk)
+            self.action_status.setText("Verification proposal rejected")
+            self.refresh_current()
         except Exception as exc:
             self._show_error(str(exc))
 

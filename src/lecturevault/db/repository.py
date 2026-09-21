@@ -1694,6 +1694,17 @@ class LectureVaultRepository:
                 result.append(_row_to_resource_block(row))
             return result
 
+    def get_resource_block(self, block_pk: str) -> ResourceBlock | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM resource_blocks WHERE block_pk = ?",
+                (block_pk,),
+            ).fetchone()
+            return _row_to_resource_block(row) if row else None
+        finally:
+            conn.close()
+
     def list_resource_blocks(
         self,
         *,
@@ -3612,6 +3623,17 @@ class LectureVaultRepository:
         finally:
             conn.close()
 
+    def get_claim_evidence_span(self, evidence_pk: str) -> ClaimEvidenceSpan | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM claim_evidence_spans WHERE evidence_pk = ?",
+                (evidence_pk,),
+            ).fetchone()
+            return _row_to_claim_evidence_span(row) if row else None
+        finally:
+            conn.close()
+
     def list_claim_evidence_spans(self, claim_pk: str) -> list[ClaimEvidenceSpan]:
         conn = open_connection(self.db_path)
         try:
@@ -5432,6 +5454,17 @@ class LectureVaultRepository:
             conn.execute("UPDATE verification_resolution_runs SET status = 'IN_REVIEW' WHERE resolution_run_pk = ?", (resolution_run_pk,))
             row = conn.execute("SELECT * FROM verification_resolutions WHERE resolution_pk = ?", (pk,)).fetchone()
             return _row_to_verification_resolution(row)
+
+    def get_verification_resolution(self, resolution_pk: str) -> VerificationResolution | None:
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM verification_resolutions WHERE resolution_pk = ?",
+                (resolution_pk,),
+            ).fetchone()
+            return None if row is None else _row_to_verification_resolution(row)
+        finally:
+            conn.close()
 
     def list_verification_resolutions(self, resolution_run_pk: str) -> list[VerificationResolution]:
         conn = open_connection(self.db_path)
