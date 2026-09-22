@@ -128,3 +128,34 @@ class VerificationReviewSnapshot:
     @property
     def read_only(self) -> bool:
         return self.resolution_status in {"READY_FOR_REVERIFY", "COMPLETED"}
+
+@dataclass(frozen=True)
+class PublicationPreviewSnapshot:
+    lecture_id: str
+    publishable: bool
+    error_message: str | None
+    publication_status: str | None
+    held_section_count: int
+    warning_count: int
+    preview_mode: str
+    graph_run_pk: str | None
+    would_reuse: bool
+    reuse_reason: str
+    candidate_version: int | None
+    candidate_path: str | None
+    active_version: int | None
+    active_published_note_pk: str | None
+    active_path: str | None
+    active_contract_version: str | None
+    historical_highest_version: int | None
+    historical_highest_published_note_pk: str | None
+    historical_highest_path: str | None
+    historical_highest_contract_version: str | None
+    anchor_status: str | None
+    anchor_target_published_note_pk: str | None
+    anchor_target_version: int | None
+    active_concept_count: int
+    active_relation_count: int
+    held_section_names: tuple[str, ...]
+    projection_conflicts: tuple[str, ...]
+    markdown: str

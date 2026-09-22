@@ -40,6 +40,16 @@ class ConceptGraphPublicationReport:
     anchor_updated: bool
     conflicts: tuple[str, ...]
 
+@dataclass(frozen=True)
+class ConceptProjectionInspection:
+    graph_run_pk: str
+    lecture_id: str
+    concept_count: int
+    relation_count: int
+    conflicts: tuple[str, ...]
+    anchor_status: str | None
+    anchor_target_published_note_pk: str | None
+
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -367,6 +377,91 @@ class ConceptGraphPublisher:
             "---", _yaml(frontmatter), "---", "", f"# {lecture.lecture_id}", "", managed,
             "", "## Personal Notes", "", "",
         ])
+
+    def concept_link_map(self, graph_run_pk: str) -> dict[str, str]:
+        """Return the graph-linked lecture heading map without mutating projection state."""
+        links: dict[str, str] = {}
+        for mention in self.repository.list_knowledge_concept_mentions(graph_run_pk=graph_run_pk):
+            if mention.publication_state != "READY":
+                continue
+            concept = self.repository.get_knowledge_concept(mention.knowledge_concept_pk)
+            if concept is not None:
+                links[mention.concept_id] = f"{self.concepts_dir}/{concept.note_slug}".replace("\\", "/")
+        return links
+
+    def inspect_projection(self, *, lecture_id: str, graph_run_pk: str) -> ConceptProjectionInspection:
+        """Inspect managed Concept/Anchor files without DB writes or Markdown mutation."""
+        _, lecture, _ = self._graph_context(graph_run_pk)
+        if lecture.lecture_id != lecture_id:
+            raise ConceptPublicationError("Lecture does not match concept graph run")
+        active_graphs = {
+            row.lecture_pk: row.graph_run_pk
+            for row in self.repository.list_concept_graph_projection_selections(
+                vault_path=self.vault_path, lecture_notes_dir=self.lecture_notes_dir, concepts_dir=self.concepts_dir
+            )
+        }
+        active_graphs[lecture.lecture_pk] = graph_run_pk
+        active_mentions = self._mentions_for_active(active_graphs)
+        desired = {m.knowledge_concept_pk for m in active_mentions}
+        records = self.repository.list_concept_note_publications(
+            vault_path=self.vault_path, concepts_dir=self.concepts_dir
+        )
+        plan_pks = desired | {r.knowledge_concept_pk for r in records}
+        concepts = [self.repository.get_knowledge_concept(pk) for pk in plan_pks]
+        conflicts: list[str] = []
+        for concept in (c for c in concepts if c is not None):
+            path = self._concept_path(concept)
+            record = self.repository.get_concept_note_publication(
+                knowledge_concept_pk=concept.knowledge_concept_pk,
+                vault_path=self.vault_path, concepts_dir=self.concepts_dir,
+            )
+            if record is None:
+                if path.exists():
+                    conflicts.append(f"Untracked concept note exists: {path}")
+                continue
+            if Path(record.output_path).resolve() != path.resolve() or not path.is_file():
+                conflicts.append(f"Tracked concept note is missing or moved: {path}")
+                continue
+            try:
+                full = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                conflicts.append(f"Concept note cannot be read: {path}: {exc}")
+                continue
+            managed = _managed_text(full)
+            if managed is None or _managed_sha256(managed) != record.managed_sha256:
+                conflicts.append(f"Managed concept block differs from registry: {path}")
+
+        anchor = self.repository.get_lecture_anchor_publication(
+            lecture_pk=lecture.lecture_pk, vault_path=self.vault_path,
+            lecture_notes_dir=self.lecture_notes_dir, concepts_dir=self.concepts_dir,
+        )
+        anchor_path = self._anchor_path(lecture)
+        if anchor is None:
+            if anchor_path.exists():
+                conflicts.append(f"Untracked lecture anchor exists: {anchor_path}")
+        elif Path(anchor.output_path).resolve() != anchor_path.resolve() or not anchor_path.is_file():
+            conflicts.append(f"Tracked lecture anchor is missing or moved: {anchor_path}")
+        else:
+            try:
+                anchor_text = anchor_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                conflicts.append(f"Lecture anchor cannot be read: {anchor_path}: {exc}")
+            else:
+                managed = _managed_text(anchor_text)
+                if managed is None or _managed_sha256(managed) != anchor.managed_sha256:
+                    conflicts.append(f"Managed lecture anchor differs from registry: {anchor_path}")
+
+        current_ready = {
+            m.knowledge_concept_pk
+            for m in self.repository.list_knowledge_concept_mentions(graph_run_pk=graph_run_pk)
+            if m.lecture_pk == lecture.lecture_pk and m.publication_state == "READY"
+        }
+        return ConceptProjectionInspection(
+            graph_run_pk=graph_run_pk, lecture_id=lecture.lecture_id, concept_count=len(current_ready),
+            relation_count=len(self.repository.list_knowledge_relations(graph_run_pk)),
+            conflicts=tuple(conflicts), anchor_status=None if anchor is None else anchor.status,
+            anchor_target_published_note_pk=None if anchor is None else anchor.target_published_note_pk,
+        )
 
     def _preflight_concepts(self, concepts) -> list[tuple[Any, Path, str | None, str | None]]:
         plan = []

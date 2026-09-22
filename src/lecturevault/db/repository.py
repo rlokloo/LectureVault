@@ -5594,6 +5594,29 @@ class LectureVaultRepository:
         finally:
             conn.close()
 
+    def find_note_publication_run(
+        self, *, resolution_run_pk: str, contract_version: str, renderer_version: str, input_hash: str
+    ) -> NotePublicationRun | None:
+        """Read-only lookup for a semantic publication identity."""
+        identity = input_hash.strip().lower()
+        if len(identity) != 64:
+            raise ValueError("Publication input_hash must be SHA-256")
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                """SELECT * FROM note_publication_runs
+                   WHERE resolution_run_pk=? AND contract_version=? AND renderer_version=? AND input_hash=?""",
+                (resolution_run_pk, contract_version, renderer_version, identity),
+            ).fetchone()
+            return None if row is None else _row_to_note_publication_run(row)
+
+    def get_published_note(self, published_note_pk: str) -> PublishedNote | None:
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM published_notes WHERE published_note_pk=?",
+                (published_note_pk,),
+            ).fetchone()
+            return None if row is None else _row_to_published_note(row)
+
     def list_published_notes(self, lecture_pk: str) -> list[PublishedNote]:
         conn = open_connection(self.db_path)
         try:

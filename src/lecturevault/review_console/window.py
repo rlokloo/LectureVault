@@ -60,6 +60,7 @@ class ReviewConsoleWindow(QMainWindow):
         self._ambiguities = ()
         self._verification_items = ()
         self._verification_snapshot = None
+        self._preview_snapshot = None
         self.setWindowTitle("LectureVault Review Console")
         self.resize(1180, 760)
         self._build_ui()
@@ -107,7 +108,7 @@ class ReviewConsoleWindow(QMainWindow):
         self.tabs.addTab(self._pipeline_tab(), "Pipeline")
         self.tabs.addTab(self._transcript_tab(), "Transcript Review")
         self.tabs.addTab(self._verification_tab(), "Verification")
-        self.tabs.addTab(self._placeholder("Side-effect-free publication preview is implemented in Stage 12.2.3."), "Preview")
+        self.tabs.addTab(self._preview_tab(), "Preview")
         layout.addWidget(self.tabs, 1)
 
         self.audio_player = AudioEvidencePlayer()
@@ -247,6 +248,27 @@ class ReviewConsoleWindow(QMainWindow):
         layout.addWidget(splitter)
         return widget
 
+    def _preview_tab(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        self.preview_status = QLabel("Publication preview: —")
+        self.preview_status.setWordWrap(True)
+        self.preview_versions = QLabel("Active publication: —")
+        self.preview_versions.setWordWrap(True)
+        self.preview_graph = QLabel("Concept Graph: —")
+        self.preview_graph.setWordWrap(True)
+        self.preview_health = QLabel("Projection health: —")
+        self.preview_health.setWordWrap(True)
+        self.preview_markdown = QTextEdit()
+        self.preview_markdown.setReadOnly(True)
+        layout.addWidget(self.preview_status)
+        layout.addWidget(self.preview_versions)
+        layout.addWidget(self.preview_graph)
+        layout.addWidget(self.preview_health)
+        layout.addWidget(QLabel("Rendered Markdown (read-only)"))
+        layout.addWidget(self.preview_markdown, 1)
+        return widget
+
     @staticmethod
     def _placeholder(text: str) -> QWidget:
         widget = QWidget()
@@ -291,6 +313,7 @@ class ReviewConsoleWindow(QMainWindow):
         self._refresh_runs(lecture_id)
         self._refresh_ambiguities(lecture_id)
         self._refresh_verification(lecture_id, self.current_run_pk())
+        self._refresh_preview(lecture_id, self.current_run_pk())
         self._refresh_audio(lecture_id)
 
     def _refresh_audio(self, lecture_id: str) -> None:
@@ -337,6 +360,7 @@ class ReviewConsoleWindow(QMainWindow):
             if snapshot is not None:
                 self._render_pipeline(snapshot)
                 self._refresh_verification(lecture_id, run_pk)
+                self._refresh_preview(lecture_id, run_pk)
 
     def _render_pipeline(self, snapshot) -> None:
         by_name = {item.step_name: item for item in snapshot.steps}
@@ -461,6 +485,55 @@ class ReviewConsoleWindow(QMainWindow):
             self.audio_player.play_range(item.audio_path, item.start_sec, item.end_sec)
         except Exception as exc:
             self._show_error(str(exc))
+
+    def _refresh_preview(self, lecture_id: str, run_pk: str | None) -> None:
+        try:
+            snapshot = self.service.publication_preview(lecture_id, run_pk)
+        except Exception as exc:
+            self._clear_preview()
+            self.preview_status.setText(f"Publication preview unavailable: {exc}")
+            return
+        self._preview_snapshot = snapshot
+        reuse = "YES" if snapshot.would_reuse else "NO"
+        self.preview_status.setText(
+            f"Status: {snapshot.publication_status or '—'} · Held: {snapshot.held_section_count} · "
+            f"Warnings: {snapshot.warning_count} · Mode: {snapshot.preview_mode} · Would reuse: {reuse}"
+        )
+        active = "—" if snapshot.active_version is None else (
+            f"v{snapshot.active_version:03d} · {snapshot.active_contract_version or 'unknown contract'} · "
+            f"{snapshot.active_published_note_pk or '—'}"
+        )
+        historical = "—" if snapshot.historical_highest_version is None else (
+            f"v{snapshot.historical_highest_version:03d} · "
+            f"{snapshot.historical_highest_contract_version or 'unknown contract'} · "
+            f"{snapshot.historical_highest_published_note_pk or '—'}"
+        )
+        candidate = "—" if snapshot.candidate_version is None else f"v{snapshot.candidate_version:03d} · {snapshot.candidate_path}"
+        self.preview_versions.setText(
+            f"Active verified publication: {active}\nHistorical highest revision: {historical}\n"
+            f"Preview target: {candidate}\nStable Anchor: {snapshot.anchor_status or '—'} → "
+            f"{snapshot.anchor_target_published_note_pk or '—'}"
+        )
+        held = ", ".join(snapshot.held_section_names) if snapshot.held_section_names else "none"
+        self.preview_graph.setText(
+            f"Concept Graph: {snapshot.graph_run_pk or '—'} · active concepts={snapshot.active_concept_count} · "
+            f"relations={snapshot.active_relation_count}\nHeld sections excluded from verified graph/body: {held}"
+        )
+        if snapshot.projection_conflicts:
+            self.preview_health.setText("Projection health: CONFLICT\n" + "\n".join(snapshot.projection_conflicts))
+        elif snapshot.publishable:
+            self.preview_health.setText(f"Projection health: OK · {snapshot.reuse_reason}")
+        else:
+            self.preview_health.setText(f"Publication not available: {snapshot.error_message or snapshot.reuse_reason}")
+        self.preview_markdown.setPlainText(snapshot.markdown)
+
+    def _clear_preview(self) -> None:
+        self._preview_snapshot = None
+        self.preview_status.setText("Publication preview: —")
+        self.preview_versions.setText("Active publication: —")
+        self.preview_graph.setText("Concept Graph: —")
+        self.preview_health.setText("Projection health: —")
+        self.preview_markdown.clear()
 
     def _refresh_verification(self, lecture_id: str, run_pk: str | None) -> None:
         try:

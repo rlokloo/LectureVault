@@ -37,6 +37,25 @@ class ObsidianPublicationReport:
     reused: bool
     wrote_file: bool
 
+@dataclass(frozen=True)
+class ObsidianPublicationPreview:
+    lecture_id: str
+    publication_run_pk: str | None
+    published_note_pk: str | None
+    version_number: int
+    output_path: Path
+    content_sha256: str
+    publication_status: str
+    held_section_count: int
+    warning_count: int
+    would_reuse: bool
+    reuse_reason: str
+    input_hash: str
+    contract_version: str
+    renderer_version: str
+    graph_run_pk: str | None
+    markdown: str
+
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -108,16 +127,10 @@ class ObsidianPublisher:
         self.vault_path = Path(vault_path).expanduser().resolve()
         self.lecture_notes_dir = lecture_notes_dir.strip().strip("/\\") or "LectureVault"
 
-    def publish(
-        self,
-        *,
-        lecture_id: str,
-        resolution_run_pk: str,
-        concept_links: dict[str, str] | None = None,
-        renderer_version: str = OBSIDIAN_RENDERER_VERSION,
-        contract_version: str = PUBLICATION_CONTRACT_VERSION,
-        graph_run_pk: str | None = None,
-    ) -> ObsidianPublicationReport:
+    def _publication_context(
+        self, *, lecture_id: str, resolution_run_pk: str, concept_links: dict[str, str] | None,
+        renderer_version: str, contract_version: str, graph_run_pk: str | None,
+    ):
         rr = self.repository.get_verification_resolution_run(resolution_run_pk)
         if rr is None:
             raise ObsidianPublicationError(f"Resolution run not found: {resolution_run_pk}")
@@ -143,7 +156,7 @@ class ObsidianPublisher:
         if verification_run.note_run_pk != note_run.note_run_pk:
             raise ObsidianPublicationError("Targeted verification does not verify the resolved note")
 
-        note_artifact = _verified_file(note_run.artifact_path, note_run.artifact_sha256, "Resolved note artifact")
+        _verified_file(note_run.artifact_path, note_run.artifact_sha256, "Resolved note artifact")
         _verified_file(verification_run.report_path, verification_run.report_sha256, "Verification report")
         resolution_artifact = _verified_file(rr.artifact_path, rr.artifact_sha256, "Resolution artifact")
         resolution_payload = json.loads(resolution_artifact.read_text(encoding="utf-8"))
@@ -159,6 +172,7 @@ class ObsidianPublisher:
         if not effective_held <= section_pks or not accepted_warnings <= section_pks:
             raise ObsidianPublicationError("Resolution artifact references a section outside the resolved note")
 
+        links = concept_links or {}
         source_snapshot = {
             "resolution_run_pk": rr.resolution_run_pk,
             "resolution_artifact_sha256": rr.artifact_sha256,
@@ -171,49 +185,56 @@ class ObsidianPublisher:
             "accepted_warning_section_pks": sorted(accepted_warnings),
             "contract_version": contract_version,
             "renderer_version": renderer_version,
-            "concept_links": dict(sorted((concept_links or {}).items())),
+            "concept_links": dict(sorted(links.items())),
             "graph_run_pk": graph_run_pk,
             "vault_path": str(self.vault_path),
             "lecture_notes_dir": self.lecture_notes_dir,
         }
-        input_hash = _json_hash(source_snapshot)
-        pub_run, _ = self.repository.create_note_publication_run(
-            lecture_pk=lecture.lecture_pk,
-            resolution_run_pk=rr.resolution_run_pk,
-            resolved_note_run_pk=note_run.note_run_pk,
-            verification_run_pk=verification_run.verification_run_pk,
-            contract_version=contract_version,
-            renderer_version=renderer_version,
-            input_hash=input_hash,
-            vault_path=self.vault_path,
-            lecture_notes_dir=self.lecture_notes_dir,
+        return (
+            rr, lecture, course, note_run, verification_run, effective_held, accepted_warnings,
+            links, _json_hash(source_snapshot),
         )
 
-        # Reuse any intact publication from the same semantic source. A user-edited
-        # file deliberately fails this test and triggers a new version instead.
-        for existing in reversed(self.repository.list_published_notes(lecture.lecture_pk)):
-            if existing.publication_run_pk != pub_run.publication_run_pk:
-                continue
+    def prepare(
+        self, *, lecture_id: str, resolution_run_pk: str, concept_links: dict[str, str] | None = None,
+        renderer_version: str = OBSIDIAN_RENDERER_VERSION,
+        contract_version: str = PUBLICATION_CONTRACT_VERSION, graph_run_pk: str | None = None,
+    ) -> ObsidianPublicationPreview:
+        """Render and inspect a publication without mutating SQLite or the Vault."""
+        (rr, lecture, course, note_run, verification_run, effective_held, accepted_warnings,
+         links, input_hash) = self._publication_context(
+            lecture_id=lecture_id, resolution_run_pk=resolution_run_pk, concept_links=concept_links,
+            renderer_version=renderer_version, contract_version=contract_version, graph_run_pk=graph_run_pk,
+        )
+        pub_run = self.repository.find_note_publication_run(
+            resolution_run_pk=rr.resolution_run_pk, contract_version=contract_version,
+            renderer_version=renderer_version, input_hash=input_hash,
+        )
+        matching_notes = []
+        if pub_run is not None:
+            matching_notes = [
+                n for n in self.repository.list_published_notes(lecture.lecture_pk)
+                if n.publication_run_pk == pub_run.publication_run_pk
+            ]
+        for existing in reversed(matching_notes):
             path = Path(existing.output_path)
             if path.is_file() and _sha256_file(path).lower() == existing.content_sha256.lower():
-                return ObsidianPublicationReport(
-                    publication_run_pk=pub_run.publication_run_pk,
-                    published_note_pk=existing.published_note_pk,
-                    lecture_id=lecture.lecture_id,
-                    version_number=existing.version_number,
-                    output_path=path,
-                    content_sha256=existing.content_sha256,
-                    publication_status=existing.publication_status,
-                    held_section_count=existing.held_section_count,
-                    warning_count=existing.warning_count,
-                    reused=True,
-                    wrote_file=False,
+                # Reuse means the immutable registered file is authoritative. Reading it also
+                # avoids changing historical frontmatter merely because the package version moved on.
+                markdown = path.read_text(encoding="utf-8")
+                return ObsidianPublicationPreview(
+                    lecture_id=lecture.lecture_id, publication_run_pk=pub_run.publication_run_pk,
+                    published_note_pk=existing.published_note_pk, version_number=existing.version_number,
+                    output_path=path, content_sha256=existing.content_sha256,
+                    publication_status=existing.publication_status, held_section_count=existing.held_section_count,
+                    warning_count=existing.warning_count, would_reuse=True,
+                    reuse_reason="intact semantic publication", input_hash=input_hash,
+                    contract_version=contract_version, renderer_version=renderer_version,
+                    graph_run_pk=graph_run_pk, markdown=markdown,
                 )
 
         version = self.repository.next_published_note_version(
-            lecture.lecture_pk,
-            vault_path=self.vault_path,
-            lecture_notes_dir=self.lecture_notes_dir,
+            lecture.lecture_pk, vault_path=self.vault_path, lecture_notes_dir=self.lecture_notes_dir
         )
         output_dir = self.vault_path / self.lecture_notes_dir / course.course_code / course.term
         while True:
@@ -222,58 +243,79 @@ class ObsidianPublisher:
             if not output_path.exists():
                 break
             version += 1
-
-        content = self._render(
-            lecture=lecture,
-            course=course,
-            note_run=note_run,
-            verification_run=verification_run,
-            rr=rr,
-            version_number=version,
-            effective_held=effective_held,
-            accepted_warnings=accepted_warnings,
-            concept_links=concept_links or {},
-            graph_run_pk=graph_run_pk,
+        markdown = self._render(
+            lecture=lecture, course=course, note_run=note_run, verification_run=verification_run, rr=rr,
+            version_number=version, effective_held=effective_held, accepted_warnings=accepted_warnings,
+            concept_links=links, graph_run_pk=graph_run_pk,
         )
-        data = content.encode("utf-8")
-        content_sha = _sha256_bytes(data)
-        _atomic_create(output_path, data)
-        if _sha256_file(output_path) != content_sha:
-            raise ObsidianPublicationError("Published file hash mismatch after write")
+        reason = "no matching semantic publication" if pub_run is None else "matching publication is missing or user-edited"
+        return ObsidianPublicationPreview(
+            lecture_id=lecture.lecture_id,
+            publication_run_pk=None if pub_run is None else pub_run.publication_run_pk,
+            published_note_pk=None, version_number=version, output_path=output_path,
+            content_sha256=_sha256_bytes(markdown.encode("utf-8")), publication_status=rr.final_status,
+            held_section_count=len(effective_held), warning_count=len(accepted_warnings),
+            would_reuse=False, reuse_reason=reason, input_hash=input_hash,
+            contract_version=contract_version, renderer_version=renderer_version,
+            graph_run_pk=graph_run_pk, markdown=markdown,
+        )
 
+    def publish(
+        self, *, lecture_id: str, resolution_run_pk: str, concept_links: dict[str, str] | None = None,
+        renderer_version: str = OBSIDIAN_RENDERER_VERSION,
+        contract_version: str = PUBLICATION_CONTRACT_VERSION, graph_run_pk: str | None = None,
+    ) -> ObsidianPublicationReport:
+        preview = self.prepare(
+            lecture_id=lecture_id, resolution_run_pk=resolution_run_pk, concept_links=concept_links,
+            renderer_version=renderer_version, contract_version=contract_version, graph_run_pk=graph_run_pk,
+        )
+        rr, lecture, _, note_run, verification_run, _, _, _, _ = self._publication_context(
+            lecture_id=lecture_id, resolution_run_pk=resolution_run_pk, concept_links=concept_links,
+            renderer_version=renderer_version, contract_version=contract_version, graph_run_pk=graph_run_pk,
+        )
+        pub_run, _ = self.repository.create_note_publication_run(
+            lecture_pk=lecture.lecture_pk, resolution_run_pk=rr.resolution_run_pk,
+            resolved_note_run_pk=note_run.note_run_pk, verification_run_pk=verification_run.verification_run_pk,
+            contract_version=contract_version, renderer_version=renderer_version, input_hash=preview.input_hash,
+            vault_path=self.vault_path, lecture_notes_dir=self.lecture_notes_dir,
+        )
+        # Re-evaluate after the run row exists. This keeps publication race-safe while prepare() itself remains pure.
+        preview = self.prepare(
+            lecture_id=lecture_id, resolution_run_pk=resolution_run_pk, concept_links=concept_links,
+            renderer_version=renderer_version, contract_version=contract_version, graph_run_pk=graph_run_pk,
+        )
+        if preview.would_reuse and preview.published_note_pk:
+            return ObsidianPublicationReport(
+                publication_run_pk=pub_run.publication_run_pk, published_note_pk=preview.published_note_pk,
+                lecture_id=lecture.lecture_id, version_number=preview.version_number,
+                output_path=preview.output_path, content_sha256=preview.content_sha256,
+                publication_status=preview.publication_status, held_section_count=preview.held_section_count,
+                warning_count=preview.warning_count, reused=True, wrote_file=False,
+            )
+
+        data = preview.markdown.encode("utf-8")
+        _atomic_create(preview.output_path, data)
+        if _sha256_file(preview.output_path) != preview.content_sha256:
+            raise ObsidianPublicationError("Published file hash mismatch after write")
         published = self.repository.add_published_note(
-            publication_run_pk=pub_run.publication_run_pk,
-            lecture_pk=lecture.lecture_pk,
-            version_number=version,
-            output_path=output_path,
-            content_sha256=content_sha,
-            source_input_hash=input_hash,
-            publication_status=rr.final_status,
-            held_section_count=len(effective_held),
-            warning_count=len(accepted_warnings),
+            publication_run_pk=pub_run.publication_run_pk, lecture_pk=lecture.lecture_pk,
+            version_number=preview.version_number, output_path=preview.output_path,
+            content_sha256=preview.content_sha256, source_input_hash=preview.input_hash,
+            publication_status=preview.publication_status, held_section_count=preview.held_section_count,
+            warning_count=preview.warning_count,
         )
         self.repository.finalize_note_publication_run(pub_run.publication_run_pk)
         self.repository.create_artifact(
-            lecture_pk=lecture.lecture_pk,
-            artifact_type="OBSIDIAN_LECTURE_NOTE",
-            file_path=output_path,
-            schema_version=PUBLICATION_ARTIFACT_SCHEMA,
-            sha256=content_sha,
-            producer="LectureVault",
-            producer_version=renderer_version,
+            lecture_pk=lecture.lecture_pk, artifact_type="OBSIDIAN_LECTURE_NOTE",
+            file_path=preview.output_path, schema_version=PUBLICATION_ARTIFACT_SCHEMA,
+            sha256=preview.content_sha256, producer="LectureVault", producer_version=renderer_version,
         )
         return ObsidianPublicationReport(
-            publication_run_pk=pub_run.publication_run_pk,
-            published_note_pk=published.published_note_pk,
-            lecture_id=lecture.lecture_id,
-            version_number=version,
-            output_path=output_path,
-            content_sha256=content_sha,
-            publication_status=rr.final_status,
-            held_section_count=len(effective_held),
-            warning_count=len(accepted_warnings),
-            reused=False,
-            wrote_file=True,
+            publication_run_pk=pub_run.publication_run_pk, published_note_pk=published.published_note_pk,
+            lecture_id=lecture.lecture_id, version_number=preview.version_number,
+            output_path=preview.output_path, content_sha256=preview.content_sha256,
+            publication_status=preview.publication_status, held_section_count=preview.held_section_count,
+            warning_count=preview.warning_count, reused=False, wrote_file=True,
         )
 
     def _omitted_enrichments(self, rr, note_run_pk: str) -> set[str]:

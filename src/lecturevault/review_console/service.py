@@ -7,6 +7,12 @@ from lecturevault.config import AppConfig, CourseConfig
 from lecturevault.db.repository import LectureVaultRepository
 from lecturevault.pipeline.factory import create_default_pipeline_executor
 from lecturevault.pipeline.orchestrator import PipelineOrchestrator
+from lecturevault.publication.obsidian import ObsidianPublisher, ObsidianPublicationError
+from lecturevault.publication.concepts import (
+    ConceptGraphPublisher,
+    CONCEPT_LINKED_CONTRACT_VERSION,
+    CONCEPT_LINKED_RENDERER_VERSION,
+)
 from lecturevault.review_console.models import (
     AmbiguityReviewItem,
     LectureAudioSource,
@@ -18,6 +24,7 @@ from lecturevault.review_console.models import (
     VerificationEvidenceItem,
     VerificationReviewItem,
     VerificationReviewSnapshot,
+    PublicationPreviewSnapshot,
 )
 from lecturevault.transcript.review import TranscriptReviewService
 
@@ -439,6 +446,149 @@ class ReviewConsoleService:
             evidence_pk=evidence.evidence_pk, evidence_role=evidence.evidence_role,
             source_type=evidence.source_type, title=title, text=text, locator=locator,
             audio_spans=tuple(spans),
+        )
+
+    def publication_preview(
+        self, lecture_id: str, pipeline_run_pk: str | None = None
+    ) -> PublicationPreviewSnapshot:
+        """Build a side-effect-free publication/graph projection preview."""
+        lecture = self._lecture(lecture_id)
+        if self.vault_path is None:
+            return PublicationPreviewSnapshot(
+                lecture_id=lecture_id, publishable=False, error_message="Obsidian vault path is not configured",
+                publication_status=None, held_section_count=0, warning_count=0, preview_mode="UNAVAILABLE",
+                graph_run_pk=None, would_reuse=False, reuse_reason="vault unavailable",
+                candidate_version=None, candidate_path=None, active_version=None, active_published_note_pk=None,
+                active_path=None, active_contract_version=None, historical_highest_version=None,
+                historical_highest_published_note_pk=None, historical_highest_path=None,
+                historical_highest_contract_version=None, anchor_status=None,
+                anchor_target_published_note_pk=None, anchor_target_version=None, active_concept_count=0,
+                active_relation_count=0, held_section_names=(), projection_conflicts=(), markdown="",
+            )
+
+        snapshot = self.pipeline_snapshot(lecture_id, pipeline_run_pk)
+        steps = {s.step_name: s for s in snapshot.steps} if snapshot is not None else {}
+        resolution_run_pk = self._step_output_pk(steps.get("VERIFICATION_RESOLUTION"))
+        if not resolution_run_pk:
+            return PublicationPreviewSnapshot(
+                lecture_id=lecture_id, publishable=False, error_message="No verification resolution run is available for this pipeline",
+                publication_status=None, held_section_count=0, warning_count=0, preview_mode="UNAVAILABLE",
+                graph_run_pk=None, would_reuse=False, reuse_reason="resolution unavailable",
+                candidate_version=None, candidate_path=None, active_version=None, active_published_note_pk=None,
+                active_path=None, active_contract_version=None, historical_highest_version=None,
+                historical_highest_published_note_pk=None, historical_highest_path=None,
+                historical_highest_contract_version=None, anchor_status=None,
+                anchor_target_published_note_pk=None, anchor_target_version=None, active_concept_count=0,
+                active_relation_count=0, held_section_names=(), projection_conflicts=(), markdown="",
+            )
+        rr = self.repository.get_verification_resolution_run(resolution_run_pk)
+        if rr is None:
+            raise KeyError(f"Resolution run not found: {resolution_run_pk}")
+
+        target_notes = [
+            n for n in self.repository.list_published_notes_for_target(
+                vault_path=self.vault_path, lecture_notes_dir=self.lecture_notes_dir
+            ) if n.lecture_pk == lecture.lecture_pk
+        ]
+        highest = max(target_notes, key=lambda n: (n.version_number, n.created_at), default=None)
+        highest_run = self.repository.get_note_publication_run(highest.publication_run_pk) if highest else None
+        anchor = self.repository.get_lecture_anchor_publication(
+            lecture_pk=lecture.lecture_pk, vault_path=self.vault_path,
+            lecture_notes_dir=self.lecture_notes_dir, concepts_dir=self.concepts_dir,
+        )
+        active_note = self.repository.get_published_note(anchor.target_published_note_pk) if anchor else None
+        active_run = self.repository.get_note_publication_run(active_note.publication_run_pk) if active_note else None
+
+        graph_run_pk = self._step_output_pk(steps.get("CONCEPT_GRAPH_BUILD"))
+        selection = self.repository.get_concept_graph_projection_selection(
+            lecture_pk=lecture.lecture_pk, vault_path=self.vault_path,
+            lecture_notes_dir=self.lecture_notes_dir, concepts_dir=self.concepts_dir,
+        )
+        if not graph_run_pk and selection is not None:
+            candidate_graph = self.repository.get_concept_graph_run(selection.graph_run_pk)
+            if candidate_graph is not None and candidate_graph.resolution_run_pk == rr.resolution_run_pk:
+                graph_run_pk = selection.graph_run_pk
+
+        preview_mode = "PLAIN"
+        graph_count = relation_count = 0
+        conflicts: tuple[str, ...] = ()
+        concept_links: dict[str, str] | None = None
+        contract_version = None
+        renderer_version = None
+        if graph_run_pk:
+            graph = self.repository.get_concept_graph_run(graph_run_pk)
+            if graph is not None and graph.status == "COMPLETED" and graph.resolution_run_pk == rr.resolution_run_pk:
+                projection = ConceptGraphPublisher(
+                    repository=self.repository, vault_path=self.vault_path,
+                    lecture_notes_dir=self.lecture_notes_dir, concepts_dir=self.concepts_dir,
+                )
+                concept_links = projection.concept_link_map(graph_run_pk)
+                inspection = projection.inspect_projection(lecture_id=lecture_id, graph_run_pk=graph_run_pk)
+                graph_count = inspection.concept_count
+                relation_count = inspection.relation_count
+                conflicts = inspection.conflicts
+                preview_mode = "ACTIVE_GRAPH_LINKED" if selection and selection.graph_run_pk == graph_run_pk else "GRAPH_LINKED"
+                contract_version = CONCEPT_LINKED_CONTRACT_VERSION
+                renderer_version = CONCEPT_LINKED_RENDERER_VERSION
+            else:
+                graph_run_pk = None
+
+        publisher = ObsidianPublisher(
+            repository=self.repository, vault_path=self.vault_path, lecture_notes_dir=self.lecture_notes_dir
+        )
+        try:
+            kwargs = {}
+            if graph_run_pk:
+                kwargs = {
+                    "concept_links": concept_links or {}, "contract_version": contract_version,
+                    "renderer_version": renderer_version, "graph_run_pk": graph_run_pk,
+                }
+            prepared = publisher.prepare(
+                lecture_id=lecture_id, resolution_run_pk=rr.resolution_run_pk, **kwargs
+            )
+            publishable = True
+            error_message = None
+        except ObsidianPublicationError as exc:
+            prepared = None
+            publishable = False
+            error_message = str(exc)
+
+        held_names: tuple[str, ...] = ()
+        if rr.artifact_path and Path(rr.artifact_path).is_file() and rr.resolved_note_run_pk:
+            try:
+                payload = json.loads(Path(rr.artifact_path).read_text(encoding="utf-8"))
+                held = set(payload.get("effective_held_section_pks") or [])
+                sections = self.repository.list_note_concept_sections(rr.resolved_note_run_pk)
+                held_names = tuple(
+                    f"{s.display_name_en} · {s.display_name_ko}"
+                    for s in sorted(sections, key=lambda x: x.section_order) if s.section_pk in held
+                )
+            except (OSError, json.JSONDecodeError):
+                held_names = ()
+
+        return PublicationPreviewSnapshot(
+            lecture_id=lecture_id, publishable=publishable, error_message=error_message,
+            publication_status=rr.final_status,
+            held_section_count=0 if prepared is None else prepared.held_section_count,
+            warning_count=0 if prepared is None else prepared.warning_count, preview_mode=preview_mode,
+            graph_run_pk=graph_run_pk, would_reuse=False if prepared is None else prepared.would_reuse,
+            reuse_reason=error_message or (prepared.reuse_reason if prepared else "unavailable"),
+            candidate_version=None if prepared is None else prepared.version_number,
+            candidate_path=None if prepared is None else str(prepared.output_path),
+            active_version=None if active_note is None else active_note.version_number,
+            active_published_note_pk=None if active_note is None else active_note.published_note_pk,
+            active_path=None if active_note is None else active_note.output_path,
+            active_contract_version=None if active_run is None else active_run.contract_version,
+            historical_highest_version=None if highest is None else highest.version_number,
+            historical_highest_published_note_pk=None if highest is None else highest.published_note_pk,
+            historical_highest_path=None if highest is None else highest.output_path,
+            historical_highest_contract_version=None if highest_run is None else highest_run.contract_version,
+            anchor_status=None if anchor is None else anchor.status,
+            anchor_target_published_note_pk=None if anchor is None else anchor.target_published_note_pk,
+            anchor_target_version=None if active_note is None else active_note.version_number,
+            active_concept_count=graph_count, active_relation_count=relation_count,
+            held_section_names=held_names, projection_conflicts=conflicts,
+            markdown="" if prepared is None else prepared.markdown,
         )
 
     def start_pipeline(self, lecture_id: str) -> PipelineActionResult:
