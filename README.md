@@ -481,3 +481,13 @@ Exact-repeat completed Stage 13.3.1 requests can reuse before retrieval planning
 Stage 13.3.1 upgrades the additive SQLite schema to v21. Existing Stage 13.2 Q&A rows are not rewritten. The v21 executor/comparison tables are created as empty forward-compatible audit structures; bounded graph traversal and comparison classification are implemented only in later Stage 13.3 slices.
 
 See `STAGE133_CONTRACT.md`, `STAGE133_IMPLEMENTATION_PLAN.md`, `APPLY_STAGE1331.md`, and `STAGE1331_AUDIT.md`.
+
+## Stage 13.3.2 — Multi-hop Retrieval Executor
+
+Stage 13.3.2 executes the validated Stage 13.3.1 retrieval plan with deterministic, bounded graph traversal. Graph expansion is limited to two hops and remains inside the exact `graph_run_pk` pinned by each search-corpus membership. A relation becomes citation-eligible only when its relation evidence resolves through a supported atomic claim to exact `CLAIM_SUPPORT` evidence; seed-search relations are not implicitly trusted once graph execution is active.
+
+The executor can fetch full section evidence for planned anchors, validate relation provenance, retrieve grounded endpoint sections, and group results by lecture. Every operation is persisted in `grounded_qa_retrieval_steps` and reconstructed by `lecturevault show-qa-run`. Exact-repeat reuse clones the retrieval audit without rerunning retrieval or provider calls.
+
+Stage 13.3.2 bumps LectureVault to 0.26.0 while retaining SQLite schema v21 because the retrieval-step tables were introduced additively in Stage 13.3.1. Cross-lecture variation classification and COMPLETE/PARTIAL/NONE coverage remain deferred to Stage 13.3.3.
+
+See `STAGE133_CONTRACT.md`, `APPLY_STAGE1332.md`, and `STAGE1332_AUDIT.md`.

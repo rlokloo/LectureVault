@@ -81,6 +81,20 @@ class StoredQASubquestion:
     created_at: str
 
 
+@dataclass(frozen=True)
+class StoredQARetrievalStep:
+    qa_retrieval_step_pk: str
+    qa_run_pk: str
+    qa_subquestion_pk: str | None
+    position: int
+    operation_type: str
+    hop_depth: int
+    graph_run_pk: str | None
+    input_json: str
+    result_json: str
+    created_at: str
+
+
 class GroundedQAStore:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
@@ -96,6 +110,10 @@ class GroundedQAStore:
     @staticmethod
     def _subquestion(row) -> StoredQASubquestion:
         return StoredQASubquestion(**dict(row))
+
+    @staticmethod
+    def _retrieval_step(row) -> StoredQARetrievalStep:
+        return StoredQARetrievalStep(**dict(row))
 
     def find_reusable_request(self, request_key_hash: str) -> StoredQARun | None:
         with open_connection(self.db_path) as conn:
@@ -286,6 +304,55 @@ class GroundedQAStore:
             ).fetchall()
         return tuple(self._subquestion(row) for row in rows)
 
+    def save_retrieval_execution(self, qa_run_pk: str, execution) -> None:
+        now = utc_now_iso()
+        status_by_id = dict(execution.subquestion_statuses)
+        with transaction(self.db_path) as conn:
+            run = conn.execute(
+                "SELECT status FROM grounded_qa_runs WHERE qa_run_pk=?", (qa_run_pk,)
+            ).fetchone()
+            if run is None:
+                raise KeyError(f"Grounded Q&A run not found: {qa_run_pk}")
+            if run["status"] != "PREPARED":
+                raise RuntimeError(f"Grounded Q&A retrieval is immutable after PREPARED: {qa_run_pk}")
+            sub_rows = conn.execute(
+                "SELECT qa_subquestion_pk, subquestion_id FROM grounded_qa_subquestions WHERE qa_run_pk=?",
+                (qa_run_pk,),
+            ).fetchall()
+            sub_pk_by_id = {row["subquestion_id"]: row["qa_subquestion_pk"] for row in sub_rows}
+            for subquestion_id, value in status_by_id.items():
+                if subquestion_id not in sub_pk_by_id:
+                    raise RuntimeError(f"Retrieval execution referenced unknown subquestion: {subquestion_id}")
+                conn.execute(
+                    "UPDATE grounded_qa_subquestions SET status=? WHERE qa_run_pk=? AND subquestion_id=?",
+                    (value, qa_run_pk, subquestion_id),
+                )
+            for step in execution.steps:
+                sub_pk = sub_pk_by_id.get(step.subquestion_id)
+                if sub_pk is None:
+                    raise RuntimeError(f"Retrieval step referenced unknown subquestion: {step.subquestion_id}")
+                conn.execute(
+                    """INSERT INTO grounded_qa_retrieval_steps(
+                           qa_retrieval_step_pk, qa_run_pk, qa_subquestion_pk, position, operation_type,
+                           hop_depth, graph_run_pk, input_json, result_json, created_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        new_pk("qaretrieval"), qa_run_pk, sub_pk, step.position, step.operation_type,
+                        step.hop_depth, step.graph_run_pk,
+                        json.dumps(step.input_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                        json.dumps(step.result_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                        now,
+                    ),
+                )
+
+    def load_retrieval_steps(self, qa_run_pk: str) -> tuple[StoredQARetrievalStep, ...]:
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM grounded_qa_retrieval_steps WHERE qa_run_pk=? ORDER BY position",
+                (qa_run_pk,),
+            ).fetchall()
+        return tuple(self._retrieval_step(row) for row in rows)
+
     def save_evidence(self, qa_run_pk: str, items: tuple[GroundedEvidenceItem, ...]) -> None:
         now = utc_now_iso()
         with transaction(self.db_path) as conn:
@@ -451,9 +518,13 @@ class GroundedQAStore:
                     "SELECT * FROM grounded_qa_subquestions WHERE qa_run_pk=? ORDER BY position",
                     (source.qa_run_pk,),
                 ).fetchall()
+                sub_pk_map: dict[str, str] = {}
                 for sub_row in sub_rows:
                     sub_data = dict(sub_row)
-                    sub_data["qa_subquestion_pk"] = new_pk("qasubq")
+                    source_sub_pk = sub_data["qa_subquestion_pk"]
+                    target_sub_pk = new_pk("qasubq")
+                    sub_pk_map[source_sub_pk] = target_sub_pk
+                    sub_data["qa_subquestion_pk"] = target_sub_pk
                     sub_data["qa_run_pk"] = target_qa_run_pk
                     sub_data["qa_plan_pk"] = target_plan_pk
                     sub_data["created_at"] = now
@@ -461,6 +532,22 @@ class GroundedQAStore:
                     conn.execute(
                         f"INSERT INTO grounded_qa_subquestions({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
                         tuple(sub_data[c] for c in cols),
+                    )
+                retrieval_rows = conn.execute(
+                    "SELECT * FROM grounded_qa_retrieval_steps WHERE qa_run_pk=? ORDER BY position",
+                    (source.qa_run_pk,),
+                ).fetchall()
+                for retrieval_row in retrieval_rows:
+                    data = dict(retrieval_row)
+                    data["qa_retrieval_step_pk"] = new_pk("qaretrieval")
+                    data["qa_run_pk"] = target_qa_run_pk
+                    source_sub_pk = data.get("qa_subquestion_pk")
+                    data["qa_subquestion_pk"] = sub_pk_map.get(source_sub_pk) if source_sub_pk else None
+                    data["created_at"] = now
+                    cols = list(data)
+                    conn.execute(
+                        f"INSERT INTO grounded_qa_retrieval_steps({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                        tuple(data[c] for c in cols),
                     )
 
             conn.execute(

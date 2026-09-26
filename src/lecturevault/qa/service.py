@@ -15,6 +15,7 @@ from .backend import (
     GroundedQAError,
 )
 from .evidence import GroundedEvidenceSelector, PACKER_VERSION, SELECTOR_VERSION
+from .executor import MultiHopRetrievalExecutor
 from .models import AnswerUnit, GroundedContext, GroundedQAResult
 from .planning import (
     COMPARISON_VERSION, EXECUTOR_VERSION, PLAN_VERSION, PLANNER_PROMPT_VERSION,
@@ -25,7 +26,7 @@ from .store import GroundedQAStore
 
 
 CONTRACT_VERSION = "stage132-grounded-qa-v1"
-QUERY_PLAN_CONTRACT_VERSION = "stage1331-query-plan-foundation-v1"
+QUERY_PLAN_CONTRACT_VERSION = "stage1332-multihop-retrieval-v1"
 
 
 def _hash(value) -> str:
@@ -52,6 +53,7 @@ class GroundedQAService:
         self.backend = backend
         self.retriever = SearchRetriever(repository)
         self.selector = GroundedEvidenceSelector(repository, config)
+        self.executor = MultiHopRetrievalExecutor(repository)
         self.store = GroundedQAStore(repository.db_path)
 
     def _request_key(self, *, search_corpus_run_pk: str, question: str, lecture_id: str | None) -> str:
@@ -219,12 +221,12 @@ class GroundedQAService:
             lecture_id=lecture_id,
             limit=self.config.retrieval_limit,
         )
-        context = self.selector.select(response=response, lecture_id=lecture_id)
+        seed_context = self.selector.select(response=response, lecture_id=lecture_id)
         catalog = build_seed_catalog(response)
 
-        # A run exists before any model planner call so planner failures remain auditable.
+        # A run exists before any model planner call so planner/retrieval failures remain auditable.
         run = self._create_run(
-            context=context,
+            context=seed_context,
             lecture_id=lecture_id,
             cache_key=request_key,
         )
@@ -236,7 +238,7 @@ class GroundedQAService:
         planner_request_ids: tuple[str, ...] = ()
         planner_output: dict | None = None
 
-        use_structured = bool(context.evidence_items) and needs_structured_planner(question, catalog)
+        use_structured = bool(seed_context.evidence_items) and needs_structured_planner(question, catalog)
         if use_structured:
             try:
                 planned = self.backend.plan(
@@ -299,6 +301,37 @@ class GroundedQAService:
             request_ids=planner_request_ids,
             planner_output=planner_output,
         )
+        try:
+            execution = self.executor.execute(
+                plan=plan,
+                seed_response=response,
+                seed_catalog=catalog,
+                lecture_id=lecture_id,
+            )
+            self.store.save_retrieval_execution(run.qa_run_pk, execution)
+            context = self.selector.select(
+                response=execution.response,
+                lecture_id=lecture_id,
+                # Stage 13.3.2 hardening: relation citations are eligible only
+                # after executor provenance validation, even when the relation
+                # was already present in the Stage 13.1 seed bundle.
+                allowed_relation_pks=set(execution.allowed_relation_pks),
+            )
+        except Exception as exc:
+            self.store.fail_run(
+                run.qa_run_pk,
+                error_code="RETRIEVAL_EXECUTION_FAILED",
+                error_message=str(exc),
+                provider_call_count=planner_calls,
+                input_tokens=planner_input_tokens,
+                output_tokens=planner_output_tokens,
+                estimated_cost_usd=planner_cost,
+                request_ids=planner_request_ids,
+            )
+            if isinstance(exc, GroundedQAError):
+                raise
+            raise GroundedQAError(f"Multi-hop retrieval execution failed: {exc}") from exc
+
         cache_key, final_context_hash, final_context_payload = self._final_identity(context=context, plan=plan)
         self.store.update_prepared_identity(
             run.qa_run_pk,

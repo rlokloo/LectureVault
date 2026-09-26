@@ -10,7 +10,7 @@ from lecturevault.search.models import SearchResponse
 PLAN_VERSION = "stage1331-retrieval-plan-v1"
 PLANNER_PROMPT_VERSION = "stage1331-query-planner-v1"
 REQUEST_KEY_VERSION = "stage1331-request-key-v1"
-EXECUTOR_VERSION = "stage1331-executor-placeholder-v1"
+EXECUTOR_VERSION = "stage1332-retrieval-executor-v1"
 COMPARISON_VERSION = "stage1331-comparison-placeholder-v1"
 
 PLANNER_MODES = ("DETERMINISTIC", "STRUCTURED_MODEL")
@@ -167,11 +167,45 @@ def needs_structured_planner(question: str, catalog: tuple[SeedAnchor, ...]) -> 
     return False
 
 
+def _deterministic_relation_types(
+    question: str, catalog: tuple[SeedAnchor, ...]
+) -> tuple[str, ...]:
+    q = normalize_question(question).lower()
+    inferred: list[str] = []
+    patterns = (
+        ("USED_FOR", r"\bused?\s+for\b|\buse(?:d)?\s+to\b|\bpurpose\b|용도|사용|쓰(?:이|는|임|여)"),
+        ("PART_OF", r"\bpart\s+of\b|\bcomponent\b|구성\s*요소|일부"),
+        ("EXAMPLE_OF", r"\bexample\s+of\b|\bexample\b|예시|사례"),
+        ("EVALUATES", r"\bevaluat(?:e|es|ed|ion)\b|평가"),
+        ("CONTRASTS_WITH", r"\bcontrast(?:s|ed)?\b|대조"),
+    )
+    for relation_type, pattern in patterns:
+        if re.search(pattern, q, re.IGNORECASE):
+            inferred.append(relation_type)
+    if inferred:
+        return tuple(dict.fromkeys(inferred))
+
+    # For a generic relation question, stay inside relation types already
+    # exposed by the provider-free seed catalog instead of inventing one.
+    return tuple(
+        dict.fromkeys(
+            relation_type
+            for anchor in catalog[:2]
+            for relation_type in anchor.relation_types
+            if relation_type in RELATION_TYPES
+        )
+    )
+
+
 def _deterministic_kind(question: str) -> str:
     q = normalize_question(question).lower()
     if re.search(r"\bwhat is\b|\bwhat are\b|뭐(?:야|예요|인가)|무엇", q):
         return "DEFINITION"
-    if re.search(r"\bhow.*(?:connect|relat)|관계|연결", q):
+    if re.search(
+        r"\bhow.*(?:connect|relat)|\bused?\s+for\b|\buse(?:d)?\s+to\b|\bpurpose\b|"
+        r"관계|연결|관련|용도|사용|쓰(?:이|는|임|여)",
+        q,
+    ):
         return "RELATION"
     return "EVIDENCE_LOOKUP"
 
@@ -181,7 +215,20 @@ def deterministic_plan(
 ) -> RetrievalPlan:
     normalized = normalize_question(question)
     anchor_ids = tuple(item.anchor_id for item in catalog[:2])
-    operations = ("FETCH_SECTION_EVIDENCE",) if anchor_ids else ("SEARCH_SUBQUESTION",)
+    kind = _deterministic_kind(question)
+    relation_types = _deterministic_relation_types(question, catalog) if kind == "RELATION" else ()
+    graph_relation_requested = bool(anchor_ids) and kind == "RELATION"
+    if graph_relation_requested:
+        operations = (
+            "FETCH_SECTION_EVIDENCE",
+            "EXPAND_GRAPH",
+            "FETCH_RELATION_PROVENANCE",
+            "FETCH_ENDPOINT_EVIDENCE",
+        )
+        max_graph_hops = 1
+    else:
+        operations = ("FETCH_SECTION_EVIDENCE",) if anchor_ids else ("SEARCH_SUBQUESTION",)
+        max_graph_hops = 0
     return RetrievalPlan(
         plan_version=PLAN_VERSION,
         planner_mode="DETERMINISTIC",
@@ -189,16 +236,16 @@ def deterministic_plan(
         normalized_question=normalized,
         lecture_filter=lecture_id,
         is_multi_part=False,
-        max_graph_hops=0,
+        max_graph_hops=max_graph_hops,
         subquestions=(
             PlanSubquestion(
                 subquestion_id="Q001",
                 position=1,
-                kind=_deterministic_kind(question),
+                kind=kind,
                 text=normalized,
                 anchor_ids=anchor_ids,
                 operations=operations,
-                relation_types=(),
+                relation_types=relation_types,
             ),
         ),
     )
@@ -266,6 +313,31 @@ def validate_structured_plan(
         anchor_ids = tuple(dict.fromkeys(str(x).strip() for x in raw_anchors if str(x).strip()))
         operations = tuple(dict.fromkeys(str(x).strip().upper() for x in raw_operations if str(x).strip()))
         relation_types = tuple(dict.fromkeys(str(x).strip().upper() for x in raw_relations if str(x).strip()))
+
+        # Canonicalize graph-relation plans before enforcing graph invariants.
+        # A structured planner may correctly request relation provenance or endpoint
+        # evidence while omitting the explicit EXPAND_GRAPH step. Those operations
+        # have no relation/endpoint inputs without traversal, so inject traversal
+        # deterministically rather than silently producing an empty provenance set.
+        graph_relation_requested = (
+            kind == "RELATION"
+            or bool(relation_types)
+            or any(
+                op in {"FETCH_RELATION_PROVENANCE", "FETCH_ENDPOINT_EVIDENCE"}
+                for op in operations
+            )
+        )
+        if graph_relation_requested and "EXPAND_GRAPH" not in operations:
+            op_list = list(operations)
+            insertion_candidates = [
+                op_list.index(op)
+                for op in ("FETCH_RELATION_PROVENANCE", "FETCH_ENDPOINT_EVIDENCE")
+                if op in op_list
+            ]
+            insert_at = min(insertion_candidates) if insertion_candidates else len(op_list)
+            op_list.insert(insert_at, "EXPAND_GRAPH")
+            operations = tuple(op_list)
+
         unknown_anchors = [x for x in anchor_ids if x not in anchors_by_id]
         if unknown_anchors:
             raise QueryPlanError(f"Planner selected unknown seed anchor ID: {unknown_anchors[0]}")

@@ -2032,6 +2032,11 @@ def cmd_show_qa_run(args: argparse.Namespace) -> int:
                 f"coverage={item.coverage_state or ''}|text={item.text}|"
                 f"anchors={item.anchor_ids_json}|operations={item.operations_json}|relations={item.relation_types_json}"
             )
+        for step in store.load_retrieval_steps(run.qa_run_pk):
+            print(
+                f"retrieval_step={step.position}|operation={step.operation_type}|hop={step.hop_depth}|"
+                f"graph_run_pk={step.graph_run_pk or ''}|input={step.input_json}|result={step.result_json}"
+            )
     if run.status == "FAILED":
         print(f"error_code={run.error_code or ''}")
         print(f"error_message={run.error_message or ''}")

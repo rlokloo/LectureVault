@@ -15,7 +15,7 @@ from .backend import GroundedQAError
 from .models import GroundedContext, GroundedEvidenceItem, HeldSection
 
 
-SELECTOR_VERSION = "stage132-evidence-selector-v1"
+SELECTOR_VERSION = "stage1332-evidence-selector-v2"
 PACKER_VERSION = "stage132-context-packer-v1"
 _WORD_RE = re.compile(r"[0-9A-Za-z_β₀₁₂₃₄₅₆₇₈₉가-힣]+", re.UNICODE)
 
@@ -140,7 +140,10 @@ class GroundedEvidenceSelector:
                 reasons.extend(f"KEEP_HOLD: {r['rationale']}" for r in rows)
         return " | ".join(dict.fromkeys(reasons)) or "Final verification resolution keeps this section on HOLD."
 
-    def select(self, *, response: SearchResponse, lecture_id: str | None = None) -> GroundedContext:
+    def select(
+        self, *, response: SearchResponse, lecture_id: str | None = None,
+        allowed_relation_pks: set[str] | None = None,
+    ) -> GroundedContext:
         memberships = {m.graph_run_pk: m for m in self.repository.list_search_corpus_memberships(response.search_corpus_run_pk)}
         candidates: list[tuple[float, dict]] = []
         held: dict[tuple[str, str], HeldSection] = {}
@@ -231,6 +234,8 @@ class GroundedEvidenceSelector:
                         (hit.graph_run_pk, hit.knowledge_concept_pk, hit.knowledge_concept_pk),
                     ).fetchall()
                     for relation in rel_rows:
+                        if allowed_relation_pks is not None and relation["relation_pk"] not in allowed_relation_pks:
+                            continue
                         rev_rows = conn.execute(
                             """SELECT relation_evidence_pk, claim_pk, evidence_pk
                                FROM knowledge_relation_evidence
