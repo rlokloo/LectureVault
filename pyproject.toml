@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lecturevault"
-version = "0.22.0"
+version = "0.23.0"
 description = "Local-first bilingual AI lecture knowledge management system"
 requires-python = ">=3.11,<3.13"
 dependencies = [

@@ -64,7 +64,7 @@ def test_stage1221_keeps_schema_v18_and_lists_lectures_newest_first(tmp_path: Pa
         course_code="TSDA", term="2026F", lecture_sequence=2,
         lecture_date=date(2026, 9, 12), create_pipeline_job=False,
     )
-    assert SCHEMA_VERSION == 18
+    assert SCHEMA_VERSION == 19
     assert [x.lecture_pk for x in repo.list_lectures(newest_first=True)] == [second.lecture_pk, first.lecture_pk]
     assert [x.lecture_pk for x in repo.list_lectures()] == [first.lecture_pk, second.lecture_pk]
 

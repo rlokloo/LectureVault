@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 
 SCHEMA_SQL = """
@@ -1038,6 +1038,33 @@ CREATE TABLE IF NOT EXISTS lecture_anchor_publications (
     UNIQUE(lecture_pk, vault_path, lecture_notes_dir, concepts_dir)
 );
 
+CREATE TABLE IF NOT EXISTS search_corpus_runs (
+    search_corpus_run_pk TEXT PRIMARY KEY,
+    course_pk TEXT NOT NULL REFERENCES courses(course_pk) ON DELETE RESTRICT,
+    contract_version TEXT NOT NULL,
+    selector_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL CHECK (length(input_hash) = 64),
+    status TEXT NOT NULL CHECK (status IN ('PREPARED', 'COMPLETED')),
+    lecture_count INTEGER NOT NULL CHECK (lecture_count >= 0),
+    graph_count INTEGER NOT NULL CHECK (graph_count >= 0),
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE(course_pk, contract_version, selector_version, input_hash)
+);
+
+CREATE TABLE IF NOT EXISTS search_corpus_memberships (
+    membership_pk TEXT PRIMARY KEY,
+    search_corpus_run_pk TEXT NOT NULL REFERENCES search_corpus_runs(search_corpus_run_pk) ON DELETE CASCADE,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    graph_run_pk TEXT NOT NULL REFERENCES concept_graph_runs(graph_run_pk) ON DELETE RESTRICT,
+    resolution_run_pk TEXT NOT NULL REFERENCES verification_resolution_runs(resolution_run_pk) ON DELETE RESTRICT,
+    resolved_note_run_pk TEXT NOT NULL REFERENCES note_generation_runs(note_run_pk) ON DELETE RESTRICT,
+    verification_run_pk TEXT NOT NULL REFERENCES verification_runs(verification_run_pk) ON DELETE RESTRICT,
+    graph_artifact_sha256 TEXT NOT NULL CHECK (length(graph_artifact_sha256) = 64),
+    created_at TEXT NOT NULL,
+    UNIQUE(search_corpus_run_pk, lecture_pk)
+);
+
 CREATE TABLE IF NOT EXISTS pipeline_runs (
     pipeline_run_pk TEXT PRIMARY KEY,
     lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
@@ -1104,6 +1131,11 @@ CREATE TABLE IF NOT EXISTS cost_usage (
     pricing_version TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_search_corpus_course_created
+    ON search_corpus_runs(course_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_search_corpus_members_run
+    ON search_corpus_memberships(search_corpus_run_pk, lecture_pk);
 
 CREATE INDEX IF NOT EXISTS idx_pipeline_runs_lecture_created
     ON pipeline_runs(lecture_pk, created_at);

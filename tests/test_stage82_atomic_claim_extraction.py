@@ -297,7 +297,7 @@ def _processor(tmp_path: Path, repo, backend):
 
 
 def test_stage82_processor_grounding_resource_separation_ambiguity_and_overlap(tmp_path: Path):
-    assert SCHEMA_VERSION == 18
+    assert SCHEMA_VERSION == 19
     repo, lecture, canonical, ambiguity, block, version = _fixture(tmp_path)
     backend = FakeBackend(block.block_pk)
     report = _processor(tmp_path, repo, backend).extract(

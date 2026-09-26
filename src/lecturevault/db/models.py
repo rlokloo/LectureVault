@@ -922,6 +922,35 @@ class LectureAnchorPublication:
     created_at: str
     updated_at: str
 
+
+
+@dataclass(frozen=True)
+class SearchCorpusRun:
+    search_corpus_run_pk: str
+    course_pk: str
+    contract_version: str
+    selector_version: str
+    input_hash: str
+    status: str
+    lecture_count: int
+    graph_count: int
+    created_at: str
+    completed_at: str | None
+
+
+@dataclass(frozen=True)
+class SearchCorpusMembership:
+    membership_pk: str
+    search_corpus_run_pk: str
+    lecture_pk: str
+    graph_run_pk: str
+    resolution_run_pk: str
+    resolved_note_run_pk: str
+    verification_run_pk: str
+    graph_artifact_sha256: str
+    created_at: str
+
+
 @dataclass(frozen=True)
 class PipelineRun:
     pipeline_run_pk: str

@@ -48,6 +48,8 @@ from lecturevault.pipeline.orchestrator import (
     PIPELINE_STEPS,
     PipelineOrchestrator,
 )
+from lecturevault.search.corpus import SearchCorpusBuilder
+from lecturevault.search.retrieval import SearchRetriever
 from lecturevault.pipeline.factory import create_default_pipeline_executor
 from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
@@ -73,6 +75,14 @@ from lecturevault.visual.analysis_processor import VisualAnalysisProcessor
 LOGGER = logging.getLogger(__name__)
 
 
+def _configure_cli_stdio_utf8() -> None:
+    """Use UTF-8 for CLI text so Windows legacy code pages cannot reject valid output."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="strict")
+
+
 def bootstrap(app_config_path: str, courses_config_path: str):
     app_config = load_app_config(app_config_path)
     try:
@@ -88,6 +98,24 @@ def bootstrap(app_config_path: str, courses_config_path: str):
     repo = LectureVaultRepository(app_config.paths.db_path)
     stored = [repo.ensure_course(course) for course in courses]
     return app_config, stored, repo
+
+
+def bootstrap_read_only(app_config_path: str, courses_config_path: str):
+    """Load CLI configuration without mutating the database or runtime state.
+
+    Read-only commands must not call ``initialize_database`` or ``ensure_course``:
+    both are intentionally write-capable bootstrap operations.
+    """
+    app_config = load_app_config(app_config_path)
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(app_config.paths.project_root / ".env", override=False)
+    except ImportError:
+        pass
+    courses = load_courses_config(courses_config_path)
+    configure_logging(app_config)
+    repo = LectureVaultRepository(app_config.paths.db_path)
+    return app_config, courses, repo
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -1809,6 +1837,92 @@ def cmd_show_pipeline(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_build_search_corpus(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    run, reused = SearchCorpusBuilder(repo).build(course_code=args.course, term=args.term)
+    print(f"search_corpus_run_pk={run.search_corpus_run_pk}")
+    print(f"course={args.course}/{args.term}")
+    print(f"status={run.status}")
+    print(f"lecture_count={run.lecture_count}")
+    print(f"graph_count={run.graph_count}")
+    print(f"reused={str(reused).lower()}")
+    print(f"input_hash={run.input_hash}")
+    return 0
+
+
+def cmd_show_search_corpus(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    run = repo.get_search_corpus_run(args.search_corpus_run_pk)
+    if run is None:
+        raise KeyError(f"Search corpus not found: {args.search_corpus_run_pk}")
+    course = repo.get_course_by_pk(run.course_pk)
+    print(f"search_corpus_run_pk={run.search_corpus_run_pk}")
+    print(f"status={run.status}")
+    print(f"course={course.course_code + '/' + course.term if course else run.course_pk}")
+    print(f"contract_version={run.contract_version}")
+    print(f"selector_version={run.selector_version}")
+    print(f"input_hash={run.input_hash}")
+    print(f"lecture_count={run.lecture_count}")
+    print(f"graph_count={run.graph_count}")
+    for m in repo.list_search_corpus_memberships(run.search_corpus_run_pk):
+        lecture = repo.get_lecture_by_pk(m.lecture_pk)
+        print(
+            f"member={m.membership_pk}|lecture_id={lecture.lecture_id if lecture else m.lecture_pk}|"
+            f"graph_run_pk={m.graph_run_pk}|resolution_run_pk={m.resolution_run_pk}|"
+            f"resolved_note_run_pk={m.resolved_note_run_pk}|verification_run_pk={m.verification_run_pk}|"
+            f"graph_sha256={m.graph_artifact_sha256}"
+        )
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap_read_only(args.config, args.courses)
+    if args.search_corpus_run_pk:
+        corpus = repo.get_search_corpus_run(args.search_corpus_run_pk)
+        if corpus is None:
+            raise KeyError(f"Search corpus not found: {args.search_corpus_run_pk}")
+    else:
+        if not args.course or not args.term:
+            raise ValueError("search requires --course and --term unless --search-corpus-run-pk is provided")
+        course = repo.get_course(args.course, args.term)
+        if course is None:
+            raise KeyError(f"Course not found: {args.course}/{args.term}")
+        corpus = repo.get_latest_completed_search_corpus(course.course_pk)
+        if corpus is None:
+            raise RuntimeError("No completed search corpus found; run build-search-corpus first")
+    response = SearchRetriever(repo).search(
+        search_corpus_run_pk=corpus.search_corpus_run_pk, query=args.query,
+        lecture_id=args.lecture_id, limit=args.limit,
+    )
+    print(f"search_corpus_run_pk={response.search_corpus_run_pk}")
+    print(f"query={response.query}")
+    print(f"result_count={response.result_count}")
+    for hit in response.hits:
+        print(
+            f"result={hit.rank}|score={hit.score:.4f}|channel={hit.channel}|lecture_id={hit.lecture_id}|"
+            f"concept={hit.display_name_en}|concept_ko={hit.display_name_ko}|gate={hit.gate_status or ''}|"
+            f"matches={','.join(hit.match_types)}|section_pk={hit.section_pk}|graph_run_pk={hit.graph_run_pk}"
+        )
+        for summary in hit.summaries:
+            print(f"summary={hit.rank}|{summary.language}|{summary.pair_id}|{summary.summary_unit_pk}|{summary.text}")
+        for claim in hit.claims:
+            print(f"claim={hit.rank}|{claim.claim_id}|{claim.claim_pk}|lang={claim.source_language or ''}|{claim.claim_text}")
+            for evidence in claim.evidence:
+                print(
+                    f"evidence={hit.rank}|{evidence.evidence_pk}|source={evidence.source_type}|segment={evidence.segment_id or ''}|"
+                    f"start={'' if evidence.start_sec is None else evidence.start_sec:.3f}|"
+                    f"end={'' if evidence.end_sec is None else evidence.end_sec:.3f}|{evidence.excerpt}"
+                    if evidence.start_sec is not None and evidence.end_sec is not None else
+                    f"evidence={hit.rank}|{evidence.evidence_pk}|source={evidence.source_type}|segment={evidence.segment_id or ''}|{evidence.excerpt}"
+                )
+        for rel in hit.relations:
+            print(
+                f"relation={hit.rank}|{rel.relation_pk}|{rel.source_name}|{rel.relation_type}|{rel.target_name}|"
+                f"direction={rel.direction}|evidence_count={len(rel.evidence)}|{rel.rationale}"
+            )
+    return 0
+
+
 def cmd_list_canonical_transcripts(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -2663,6 +2777,33 @@ def build_parser() -> argparse.ArgumentParser:
     show_pipeline.add_argument("--pipeline-run-pk")
     show_pipeline.set_defaults(func=cmd_show_pipeline)
 
+    build_search = sub.add_parser(
+        "build-search-corpus",
+        help="Build/reuse a Stage 13.1 immutable search corpus from completed pipeline graph lineages",
+    )
+    build_search.add_argument("--course", required=True)
+    build_search.add_argument("--term", required=True)
+    build_search.set_defaults(func=cmd_build_search_corpus)
+
+    show_search = sub.add_parser(
+        "show-search-corpus",
+        help="Show one Stage 13.1 search corpus and selected lecture graph lineages",
+    )
+    show_search.add_argument("--search-corpus-run-pk", required=True)
+    show_search.set_defaults(func=cmd_show_search_corpus)
+
+    search_cmd = sub.add_parser(
+        "search",
+        help="Deterministically search verified LectureVault claims, summaries, and graph relations",
+    )
+    search_cmd.add_argument("--course")
+    search_cmd.add_argument("--term")
+    search_cmd.add_argument("--search-corpus-run-pk")
+    search_cmd.add_argument("--lecture-id")
+    search_cmd.add_argument("--query", required=True)
+    search_cmd.add_argument("--limit", type=int, default=10)
+    search_cmd.set_defaults(func=cmd_search)
+
     list_canonical = sub.add_parser(
         "list-canonical-transcripts",
         help="List Canonical Transcript versions, including legacy Stage 7.5 canonical-equivalent artifacts",
@@ -2819,6 +2960,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_cli_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

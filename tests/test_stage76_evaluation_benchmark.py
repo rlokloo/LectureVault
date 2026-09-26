@@ -149,7 +149,7 @@ def _gold(benchmark: BenchmarkService, sample_pk: str, tmp_path: Path, *, terms=
 
 
 def test_stage76_schema_v8_and_cli_contract_exists():
-    assert SCHEMA_VERSION == 18
+    assert SCHEMA_VERSION == 19
     parser = build_parser()
     add = parser.parse_args([
         "benchmark-add-sample", "--lecture-id", "L01", "--segment-id", "C0001",

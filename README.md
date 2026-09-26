@@ -422,3 +422,17 @@ Opening the Review Console is read-only with respect to the LectureVault databas
 `lecturevault review-console` now includes a side-effect-free Preview tab. The preview uses the same Obsidian renderer and publication identity logic as the real publisher but performs only read operations: it does not create publication runs, published-note rows, artifacts, graph selections, anchor updates, or Markdown files.
 
 For lectures with an active concept-graph projection, Preview renders the graph-linked lecture note and distinguishes the Stable Anchor target from the numerically highest historical revision. It also reports the active graph, concept/relation counts, held sections, prospective reuse/version/path, and managed Concept/Anchor conflicts without changing registry status.
+
+
+## Stage 13.1 — Search Corpus & Deterministic Retrieval
+
+Stage 13.1 introduces an immutable search-corpus snapshot over completed Stage 12 pipeline graph lineages. Search reads SQLite knowledge concepts, final note sections, atomic claims, summaries, typed relations, and evidence directly; Obsidian Markdown is not a search source.
+
+```bash
+lecturevault build-search-corpus --course TSDA --term 2026F
+lecturevault show-search-corpus --search-corpus-run-pk searchcorpus_...
+lecturevault search --course TSDA --term 2026F --query "residual"
+lecturevault search --course TSDA --term 2026F --query "잔차가 뭐야?"
+```
+
+The corpus selector uses the latest completed pipeline for each lecture and records the graph/resolution/resolved-note/final-verification identities rather than the pipeline-run identity itself. Audit-only reruns that reuse the same immutable graph therefore reuse the same search corpus. Retrieval is provider-free and deterministic: exact English/Korean concept names and aliases are ranked first, then claim/summary lexical matches and verified relation context. One-hop graph expansion is restricted to the graph run selected by the corpus snapshot. Academic HOLD sections, lab procedure sections, and administrative sections remain searchable as separate channels; HOLD content is never used for verified graph traversal.

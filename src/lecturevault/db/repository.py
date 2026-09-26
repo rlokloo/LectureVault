@@ -81,6 +81,8 @@ from .models import (
     LectureAnchorPublication,
     PipelineRun,
     PipelineStepRun,
+    SearchCorpusRun,
+    SearchCorpusMembership,
 )
 
 
@@ -128,6 +130,14 @@ def _row_to_concept_graph_projection_selection(row: sqlite3.Row) -> ConceptGraph
 
 def _row_to_lecture_anchor_publication(row: sqlite3.Row) -> LectureAnchorPublication:
     return LectureAnchorPublication(**dict(row))
+
+def _row_to_search_corpus_run(row: sqlite3.Row) -> SearchCorpusRun:
+    return SearchCorpusRun(**dict(row))
+
+
+def _row_to_search_corpus_membership(row: sqlite3.Row) -> SearchCorpusMembership:
+    return SearchCorpusMembership(**dict(row))
+
 
 def _row_to_pipeline_run(row: sqlite3.Row) -> PipelineRun:
     return PipelineRun(**dict(row))
@@ -6200,3 +6210,113 @@ class LectureVaultRepository:
             )
             row = conn.execute("SELECT * FROM pipeline_step_runs WHERE pipeline_step_run_pk=?", (pipeline_step_run_pk,)).fetchone()
         return _row_to_pipeline_step_run(row)
+
+    def get_search_corpus_run(self, search_corpus_run_pk: str) -> SearchCorpusRun | None:
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM search_corpus_runs WHERE search_corpus_run_pk=?",
+                (search_corpus_run_pk,),
+            ).fetchone()
+            return None if row is None else _row_to_search_corpus_run(row)
+
+    def find_search_corpus_run(
+        self,
+        *,
+        course_pk: str,
+        contract_version: str,
+        selector_version: str,
+        input_hash: str,
+    ) -> SearchCorpusRun | None:
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                """SELECT * FROM search_corpus_runs
+                   WHERE course_pk=? AND contract_version=? AND selector_version=? AND input_hash=?
+                   ORDER BY created_at DESC, search_corpus_run_pk DESC LIMIT 1""",
+                (course_pk, contract_version, selector_version, input_hash),
+            ).fetchone()
+            return None if row is None else _row_to_search_corpus_run(row)
+
+    def get_latest_completed_search_corpus(self, course_pk: str) -> SearchCorpusRun | None:
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                """SELECT * FROM search_corpus_runs
+                   WHERE course_pk=? AND status='COMPLETED'
+                   ORDER BY created_at DESC, search_corpus_run_pk DESC LIMIT 1""",
+                (course_pk,),
+            ).fetchone()
+            return None if row is None else _row_to_search_corpus_run(row)
+
+    def list_search_corpus_runs(self, *, course_pk: str | None = None) -> list[SearchCorpusRun]:
+        with open_connection(self.db_path) as conn:
+            if course_pk is None:
+                rows = conn.execute(
+                    "SELECT * FROM search_corpus_runs ORDER BY created_at, search_corpus_run_pk"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM search_corpus_runs WHERE course_pk=? ORDER BY created_at, search_corpus_run_pk",
+                    (course_pk,),
+                ).fetchall()
+            return [_row_to_search_corpus_run(row) for row in rows]
+
+    def list_search_corpus_memberships(self, search_corpus_run_pk: str) -> list[SearchCorpusMembership]:
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(
+                """SELECT * FROM search_corpus_memberships
+                   WHERE search_corpus_run_pk=? ORDER BY lecture_pk, membership_pk""",
+                (search_corpus_run_pk,),
+            ).fetchall()
+            return [_row_to_search_corpus_membership(row) for row in rows]
+
+    def create_search_corpus(
+        self,
+        *,
+        course_pk: str,
+        contract_version: str,
+        selector_version: str,
+        input_hash: str,
+        memberships: list[dict[str, str]],
+    ) -> tuple[SearchCorpusRun, bool]:
+        existing = self.find_search_corpus_run(
+            course_pk=course_pk, contract_version=contract_version,
+            selector_version=selector_version, input_hash=input_hash,
+        )
+        if existing is not None and existing.status == "COMPLETED":
+            return existing, True
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            row = conn.execute(
+                """SELECT * FROM search_corpus_runs
+                   WHERE course_pk=? AND contract_version=? AND selector_version=? AND input_hash=?""",
+                (course_pk, contract_version, selector_version, input_hash),
+            ).fetchone()
+            if row is None:
+                run_pk = new_pk("searchcorpus")
+                conn.execute(
+                    """INSERT INTO search_corpus_runs(
+                        search_corpus_run_pk, course_pk, contract_version, selector_version, input_hash,
+                        status, lecture_count, graph_count, created_at, completed_at
+                    ) VALUES (?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?, NULL)""",
+                    (run_pk, course_pk, contract_version, selector_version, input_hash,
+                     len(memberships), len(memberships), now),
+                )
+            else:
+                run_pk = row["search_corpus_run_pk"]
+                conn.execute("DELETE FROM search_corpus_memberships WHERE search_corpus_run_pk=?", (run_pk,))
+            for item in memberships:
+                conn.execute(
+                    """INSERT INTO search_corpus_memberships(
+                        membership_pk, search_corpus_run_pk, lecture_pk, graph_run_pk, resolution_run_pk,
+                        resolved_note_run_pk, verification_run_pk, graph_artifact_sha256, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (new_pk("searchmember"), run_pk, item["lecture_pk"], item["graph_run_pk"],
+                     item["resolution_run_pk"], item["resolved_note_run_pk"], item["verification_run_pk"],
+                     item["graph_artifact_sha256"], now),
+                )
+            conn.execute(
+                """UPDATE search_corpus_runs SET status='COMPLETED', lecture_count=?, graph_count=?, completed_at=?
+                   WHERE search_corpus_run_pk=?""",
+                (len(memberships), len(memberships), now, run_pk),
+            )
+            row = conn.execute("SELECT * FROM search_corpus_runs WHERE search_corpus_run_pk=?", (run_pk,)).fetchone()
+        return _row_to_search_corpus_run(row), False

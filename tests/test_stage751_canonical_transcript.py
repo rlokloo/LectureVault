@@ -150,7 +150,7 @@ def _payload(result) -> dict:
 
 
 def test_stage751_schema_stays_v7_and_both_cli_names_exist():
-    assert SCHEMA_VERSION == 18
+    assert SCHEMA_VERSION == 19
     parser = build_parser()
     canonical = parser.parse_args(["materialize-canonical-transcript", "--lecture-id", "L01"])
     legacy = parser.parse_args(["materialize-golden-transcript", "--lecture-id", "L01"])

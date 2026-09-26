@@ -104,7 +104,7 @@ class FakeBackend:
 
 
 def test_stage92_processor_multilingual_grounding_and_completed_reuse(tmp_path: Path):
-    assert SCHEMA_VERSION == 18
+    assert SCHEMA_VERSION == 19
     repo, lecture, canonical, claim_run, grouping_run, claims, groups = _stage8_fixture(tmp_path)
     backend = FakeBackend()
     processor = BilingualNoteSynthesisProcessor(
