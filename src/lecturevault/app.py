@@ -2016,6 +2016,22 @@ def cmd_show_qa_run(args: argparse.Namespace) -> int:
     print(f"provider_call_count={run.provider_call_count}")
     print(f"created_at={run.created_at}")
     print(f"completed_at={run.completed_at or ''}")
+    plan = store.load_plan(run.qa_run_pk)
+    if plan is not None:
+        print(f"plan_status={plan.validation_status}")
+        print(f"plan_version={plan.plan_version}")
+        print(f"planner_mode={plan.planner_mode}")
+        print(f"planner_prompt_version={plan.planner_prompt_version}")
+        print(f"planner_provider_call_count={plan.provider_call_count}")
+        print(f"request_key_hash={plan.request_key_hash}")
+        if plan.validation_error:
+            print(f"plan_error={plan.validation_error}")
+        for item in store.load_subquestions(run.qa_run_pk):
+            print(
+                f"subquestion={item.subquestion_id}|kind={item.kind}|status={item.status}|"
+                f"coverage={item.coverage_state or ''}|text={item.text}|"
+                f"anchors={item.anchor_ids_json}|operations={item.operations_json}|relations={item.relation_types_json}"
+            )
     if run.status == "FAILED":
         print(f"error_code={run.error_code or ''}")
         print(f"error_message={run.error_message or ''}")
@@ -2929,7 +2945,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ask_cmd = sub.add_parser(
         "ask",
-        help="Answer from Stage 13.1 corpus evidence with Stage 13.2 grounding and exact citations",
+        help="Answer from Stage 13.1 corpus evidence with Stage 13.3.1 planning and Stage 13.2 grounding",
     )
     ask_cmd.add_argument("--course")
     ask_cmd.add_argument("--term")
@@ -2941,7 +2957,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     list_qa_cmd = sub.add_parser(
         "list-qa-runs",
-        help="List persisted Stage 13.2 grounded Q&A history without mutating the database",
+        help="List persisted grounded Q&A history without mutating the database",
     )
     list_qa_cmd.add_argument("--course")
     list_qa_cmd.add_argument("--term")
@@ -2950,7 +2966,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     show_qa_cmd = sub.add_parser(
         "show-qa-run",
-        help="Show one persisted Stage 13.2 answer, grounding result, and exact evidence citations",
+        help="Show one persisted Q&A plan, answer, grounding result, and exact evidence citations",
     )
     show_qa_cmd.add_argument("--qa-run-pk", required=True)
     show_qa_cmd.set_defaults(func=cmd_show_qa_run)

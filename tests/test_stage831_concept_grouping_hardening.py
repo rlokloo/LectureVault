@@ -209,7 +209,7 @@ def test_stage831_mixed_admin_seed_can_be_academic_but_pure_admin_group_is_guard
 
 
 def test_stage831_repository_allows_admin_claim_inside_semantic_academic_group(tmp_path: Path):
-    assert SCHEMA_VERSION == 20
+    assert SCHEMA_VERSION == 21
     repo, lecture, claim_run_pk = _repo_fixture(tmp_path)
     run, reused = repo.create_concept_grouping_run(
         lecture_pk=lecture.lecture_pk,

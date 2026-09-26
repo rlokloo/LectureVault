@@ -9,6 +9,10 @@ from typing import Any, Protocol
 from lecturevault.config import GroundedQAConfig
 
 from .models import AnswerUnit, GroundedContext
+from .planning import (
+    MAX_GRAPH_HOPS, MAX_SUBQUESTIONS, PLANNER_PROMPT_VERSION, RELATION_TYPES,
+    RETRIEVAL_OPERATIONS, SUBQUESTION_KINDS, SeedAnchor, planner_input_payload,
+)
 
 
 ANSWER_PROMPT_VERSION = "stage132-grounded-answer-v1"
@@ -30,6 +34,46 @@ Judge each answer unit ONLY against the exact cited evidence supplied in INPUT_J
 SUPPORTED means the cited evidence directly supports the entire answer unit, including qualifications and lecture attribution.
 UNSUPPORTED means any material part is absent, stronger than the evidence, contradicts the evidence, or improperly merges different lectures.
 Return one verdict for every unit position and no others."""
+
+
+_PLANNER_SYSTEM = """You are LectureVault's retrieval query planner.
+Plan where LectureVault should look; do NOT answer the user's question and do NOT add facts.
+You may use only anchor_id values supplied in seed_anchor_catalog and only the allowed operation/relation vocabularies.
+Preserve any explicit lecture filter. Decompose only when necessary and keep the plan bounded.
+Planner text is retrieval-only and is never evidence."""
+
+_PLANNER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["is_multi_part", "max_graph_hops", "subquestions"],
+    "properties": {
+        "is_multi_part": {"type": "boolean"},
+        "max_graph_hops": {"type": "integer", "minimum": 0, "maximum": MAX_GRAPH_HOPS},
+        "subquestions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_SUBQUESTIONS,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["kind", "text", "anchor_ids", "operations", "relation_types"],
+                "properties": {
+                    "kind": {"type": "string", "enum": list(SUBQUESTION_KINDS)},
+                    "text": {"type": "string", "minLength": 1},
+                    "anchor_ids": {"type": "array", "items": {"type": "string"}},
+                    "operations": {
+                        "type": "array", "minItems": 1,
+                        "items": {"type": "string", "enum": list(RETRIEVAL_OPERATIONS)},
+                    },
+                    "relation_types": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": list(RELATION_TYPES)},
+                    },
+                },
+            },
+        },
+    },
+}
 
 _ANSWER_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -91,6 +135,10 @@ class BackendCall:
 
 
 class GroundedQABackend(Protocol):
+    def plan(
+        self, *, question: str, lecture_id: str | None, seed_catalog: tuple[SeedAnchor, ...],
+    ) -> BackendCall: ...
+
     def generate(
         self, *, question: str, context: GroundedContext,
         repair_feedback: tuple[dict[str, Any], ...] | None = None,
@@ -176,6 +224,16 @@ class OpenAIGroundedQABackend:
             estimated_cost_usd=self._cost(inp, out),
             request_ids=(str(req_id),) if req_id else (),
             latency_ms=latency_ms,
+        )
+
+    def plan(
+        self, *, question: str, lecture_id: str | None, seed_catalog: tuple[SeedAnchor, ...],
+    ) -> BackendCall:
+        return self._call(
+            system=_PLANNER_SYSTEM,
+            payload=planner_input_payload(question=question, lecture_id=lecture_id, catalog=seed_catalog),
+            schema_name="lecturevault_stage1331_query_plan",
+            schema=_PLANNER_SCHEMA,
         )
 
     def generate(

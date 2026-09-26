@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 
 SCHEMA_SQL = """
@@ -1151,6 +1151,89 @@ CREATE TABLE IF NOT EXISTS grounded_qa_answer_units (
     UNIQUE(qa_run_pk, position)
 );
 
+-- Stage 13.3.1 query planning foundation. These tables are additive and do not
+-- rewrite Stage 13.2 Q&A history. Later Stage 13.3 slices populate executor and
+-- comparison records while preserving the same plan identity.
+CREATE TABLE IF NOT EXISTS grounded_qa_plans (
+    qa_plan_pk TEXT PRIMARY KEY,
+    qa_run_pk TEXT NOT NULL UNIQUE REFERENCES grounded_qa_runs(qa_run_pk) ON DELETE CASCADE,
+    plan_version TEXT NOT NULL,
+    planner_mode TEXT NOT NULL CHECK (planner_mode IN ('DETERMINISTIC', 'STRUCTURED_MODEL')),
+    planner_prompt_version TEXT NOT NULL,
+    request_key_hash TEXT NOT NULL CHECK (length(request_key_hash) = 64),
+    validation_status TEXT NOT NULL CHECK (validation_status IN ('VALID', 'INVALID')),
+    plan_json TEXT,
+    planner_output_json TEXT,
+    validation_error TEXT,
+    provider_call_count INTEGER NOT NULL DEFAULT 0 CHECK (provider_call_count >= 0),
+    input_tokens INTEGER CHECK (input_tokens IS NULL OR input_tokens >= 0),
+    output_tokens INTEGER CHECK (output_tokens IS NULL OR output_tokens >= 0),
+    estimated_cost_usd REAL CHECK (estimated_cost_usd IS NULL OR estimated_cost_usd >= 0),
+    request_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    CHECK ((validation_status='VALID' AND plan_json IS NOT NULL AND validation_error IS NULL)
+        OR (validation_status='INVALID' AND validation_error IS NOT NULL))
+);
+
+CREATE TABLE IF NOT EXISTS grounded_qa_subquestions (
+    qa_subquestion_pk TEXT PRIMARY KEY,
+    qa_run_pk TEXT NOT NULL REFERENCES grounded_qa_runs(qa_run_pk) ON DELETE CASCADE,
+    qa_plan_pk TEXT NOT NULL REFERENCES grounded_qa_plans(qa_plan_pk) ON DELETE CASCADE,
+    subquestion_id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK (position > 0),
+    kind TEXT NOT NULL CHECK (kind IN ('DEFINITION','RELATION','COMPARE_CONCEPTS','COMPARE_LECTURES','EVIDENCE_LOOKUP','OVERVIEW')),
+    text TEXT NOT NULL CHECK (length(trim(text)) > 0),
+    anchor_ids_json TEXT NOT NULL,
+    operations_json TEXT NOT NULL,
+    relation_types_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PLANNED' CHECK (status IN ('PLANNED','EXECUTED','UNRESOLVED')),
+    coverage_state TEXT CHECK (coverage_state IS NULL OR coverage_state IN ('COMPLETE','PARTIAL','NONE')),
+    created_at TEXT NOT NULL,
+    UNIQUE(qa_run_pk, subquestion_id),
+    UNIQUE(qa_run_pk, position)
+);
+
+CREATE TABLE IF NOT EXISTS grounded_qa_retrieval_steps (
+    qa_retrieval_step_pk TEXT PRIMARY KEY,
+    qa_run_pk TEXT NOT NULL REFERENCES grounded_qa_runs(qa_run_pk) ON DELETE CASCADE,
+    qa_subquestion_pk TEXT REFERENCES grounded_qa_subquestions(qa_subquestion_pk) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position > 0),
+    operation_type TEXT NOT NULL CHECK (operation_type IN ('SEARCH_SUBQUESTION','FETCH_SECTION_EVIDENCE','EXPAND_GRAPH','FETCH_RELATION_PROVENANCE','FETCH_ENDPOINT_EVIDENCE','GROUP_BY_LECTURE')),
+    hop_depth INTEGER NOT NULL DEFAULT 0 CHECK (hop_depth BETWEEN 0 AND 2),
+    graph_run_pk TEXT REFERENCES concept_graph_runs(graph_run_pk) ON DELETE RESTRICT,
+    input_json TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(qa_run_pk, position)
+);
+
+CREATE TABLE IF NOT EXISTS grounded_qa_comparisons (
+    qa_comparison_pk TEXT PRIMARY KEY,
+    qa_run_pk TEXT NOT NULL REFERENCES grounded_qa_runs(qa_run_pk) ON DELETE CASCADE,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('LECTURE','CONCEPT')),
+    variation_class TEXT NOT NULL CHECK (variation_class IN ('NO_MATERIAL_DIFFERENCE','COMPATIBLE_VARIATION','DIFFERENT_EMPHASIS','UNRESOLVED_CONFLICT')),
+    scope_json TEXT NOT NULL,
+    rationale TEXT NOT NULL CHECK (length(trim(rationale)) > 0),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS grounded_qa_comparison_evidence (
+    qa_comparison_evidence_pk TEXT PRIMARY KEY,
+    qa_comparison_pk TEXT NOT NULL REFERENCES grounded_qa_comparisons(qa_comparison_pk) ON DELETE CASCADE,
+    qa_evidence_pk TEXT NOT NULL REFERENCES grounded_qa_evidence(qa_evidence_pk) ON DELETE RESTRICT,
+    side_label TEXT NOT NULL CHECK (length(trim(side_label)) > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE(qa_comparison_pk, qa_evidence_pk, side_label)
+);
+
+CREATE TABLE IF NOT EXISTS grounded_qa_answer_unit_subquestions (
+    qa_answer_unit_subquestion_pk TEXT PRIMARY KEY,
+    qa_answer_unit_pk TEXT NOT NULL REFERENCES grounded_qa_answer_units(qa_answer_unit_pk) ON DELETE CASCADE,
+    qa_subquestion_pk TEXT NOT NULL REFERENCES grounded_qa_subquestions(qa_subquestion_pk) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    UNIQUE(qa_answer_unit_pk, qa_subquestion_pk)
+);
+
 CREATE TABLE IF NOT EXISTS pipeline_runs (
     pipeline_run_pk TEXT PRIMARY KEY,
     lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
@@ -1232,6 +1315,14 @@ CREATE INDEX IF NOT EXISTS idx_grounded_qa_evidence_provenance
     ON grounded_qa_evidence(graph_run_pk, section_pk, claim_pk, evidence_pk);
 CREATE INDEX IF NOT EXISTS idx_grounded_qa_answer_units_run_position
     ON grounded_qa_answer_units(qa_run_pk, position);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_plans_request
+    ON grounded_qa_plans(request_key_hash, validation_status, created_at);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_subquestions_run_position
+    ON grounded_qa_subquestions(qa_run_pk, position);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_retrieval_steps_run_position
+    ON grounded_qa_retrieval_steps(qa_run_pk, position);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_comparisons_run
+    ON grounded_qa_comparisons(qa_run_pk, created_at);
 
 CREATE INDEX IF NOT EXISTS idx_pipeline_runs_lecture_created
     ON pipeline_runs(lecture_pk, created_at);

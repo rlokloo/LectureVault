@@ -242,10 +242,10 @@ def test_stage1122_v16_to_v17_additive_migration_preserves_graph_history(tmp_pat
         conn.close()
 
     initialize_database(repo.db_path)
-    assert SCHEMA_VERSION == 20
+    assert SCHEMA_VERSION == 21
     conn = sqlite3.connect(repo.db_path)
     try:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "20"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "21"
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"concept_graph_projection_selections", "lecture_anchor_publications"} <= tables
         preserved = [r[0] for r in conn.execute(

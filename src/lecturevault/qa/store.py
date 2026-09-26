@@ -8,6 +8,7 @@ from lecturevault.db.connection import open_connection, transaction
 from lecturevault.db.repository import new_pk, utc_now_iso
 
 from .models import AnswerUnit, GroundedContext, GroundedEvidenceItem, GroundedQAResult
+from .planning import RetrievalPlan
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,43 @@ class StoredQARun:
     completed_at: str | None
 
 
+@dataclass(frozen=True)
+class StoredQAPlan:
+    qa_plan_pk: str
+    qa_run_pk: str
+    plan_version: str
+    planner_mode: str
+    planner_prompt_version: str
+    request_key_hash: str
+    validation_status: str
+    plan_json: str | None
+    planner_output_json: str | None
+    validation_error: str | None
+    provider_call_count: int
+    input_tokens: int | None
+    output_tokens: int | None
+    estimated_cost_usd: float | None
+    request_ids_json: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class StoredQASubquestion:
+    qa_subquestion_pk: str
+    qa_run_pk: str
+    qa_plan_pk: str
+    subquestion_id: str
+    position: int
+    kind: str
+    text: str
+    anchor_ids_json: str
+    operations_json: str
+    relation_types_json: str
+    status: str
+    coverage_state: str | None
+    created_at: str
+
+
 class GroundedQAStore:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
@@ -50,6 +88,53 @@ class GroundedQAStore:
     @staticmethod
     def _run(row) -> StoredQARun:
         return StoredQARun(**dict(row))
+
+    @staticmethod
+    def _plan(row) -> StoredQAPlan:
+        return StoredQAPlan(**dict(row))
+
+    @staticmethod
+    def _subquestion(row) -> StoredQASubquestion:
+        return StoredQASubquestion(**dict(row))
+
+    def find_reusable_request(self, request_key_hash: str) -> StoredQARun | None:
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                """SELECT q.* FROM grounded_qa_runs q
+                   JOIN grounded_qa_plans p ON p.qa_run_pk=q.qa_run_pk
+                   WHERE p.request_key_hash=? AND p.validation_status='VALID' AND q.status='COMPLETED'
+                   ORDER BY q.created_at DESC, q.qa_run_pk DESC LIMIT 1""",
+                (request_key_hash,),
+            ).fetchone()
+        return None if row is None else self._run(row)
+
+    def create_reuse_run_from_source(self, source: StoredQARun) -> StoredQARun:
+        if source.status != "COMPLETED":
+            raise ValueError(f"Reusable Q&A source is not completed: {source.qa_run_pk}")
+        now = utc_now_iso()
+        pk = new_pk("qarun")
+        with transaction(self.db_path) as conn:
+            conn.execute(
+                """INSERT INTO grounded_qa_runs(
+                       qa_run_pk, search_corpus_run_pk, question, lecture_id,
+                       contract_version, selector_version, packer_version,
+                       answer_prompt_version, verifier_prompt_version,
+                       provider, model, reasoning_effort, cache_key_hash, context_hash, context_json,
+                       status, outcome, answer_text, reason, reused_from_qa_run_pk,
+                       provider_call_count, input_tokens, output_tokens, estimated_cost_usd,
+                       request_ids_json, error_code, error_message, created_at, completed_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                             'PREPARED', NULL, NULL, NULL, ?, 0, NULL, NULL, NULL, '[]', NULL, NULL, ?, NULL)""",
+                (
+                    pk, source.search_corpus_run_pk, source.question, source.lecture_id,
+                    source.contract_version, source.selector_version, source.packer_version,
+                    source.answer_prompt_version, source.verifier_prompt_version,
+                    source.provider, source.model, source.reasoning_effort, source.cache_key_hash,
+                    source.context_hash, source.context_json, source.qa_run_pk, now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM grounded_qa_runs WHERE qa_run_pk=?", (pk,)).fetchone()
+        return self._run(row)
 
     def find_reusable(self, cache_key_hash: str) -> StoredQARun | None:
         with open_connection(self.db_path) as conn:
@@ -93,6 +178,113 @@ class GroundedQAStore:
             )
             row = conn.execute("SELECT * FROM grounded_qa_runs WHERE qa_run_pk=?", (pk,)).fetchone()
         return self._run(row)
+
+    def update_prepared_identity(
+        self, qa_run_pk: str, *, cache_key_hash: str, context_hash: str, context_payload: dict,
+    ) -> None:
+        context_json = json.dumps(
+            context_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT status FROM grounded_qa_runs WHERE qa_run_pk=?", (qa_run_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Grounded Q&A run not found: {qa_run_pk}")
+            if row["status"] != "PREPARED":
+                raise RuntimeError(f"Grounded Q&A run identity is immutable after PREPARED: {qa_run_pk}")
+            conn.execute(
+                "UPDATE grounded_qa_runs SET cache_key_hash=?, context_hash=?, context_json=? WHERE qa_run_pk=?",
+                (cache_key_hash, context_hash, context_json, qa_run_pk),
+            )
+
+    def save_plan(
+        self, qa_run_pk: str, *, request_key_hash: str, plan: RetrievalPlan,
+        provider_call_count: int = 0, input_tokens: int | None = None,
+        output_tokens: int | None = None, estimated_cost_usd: float | None = 0.0,
+        request_ids: tuple[str, ...] = (), planner_output: dict | None = None,
+    ) -> StoredQAPlan:
+        now = utc_now_iso()
+        plan_pk = new_pk("qaplan")
+        plan_json = json.dumps(plan.prompt_payload(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        output_json = None if planner_output is None else json.dumps(
+            planner_output, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT status FROM grounded_qa_runs WHERE qa_run_pk=?", (qa_run_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Grounded Q&A run not found: {qa_run_pk}")
+            if row["status"] != "PREPARED":
+                raise RuntimeError(f"Grounded Q&A plan is immutable after PREPARED: {qa_run_pk}")
+            conn.execute(
+                """INSERT INTO grounded_qa_plans(
+                       qa_plan_pk, qa_run_pk, plan_version, planner_mode, planner_prompt_version,
+                       request_key_hash, validation_status, plan_json, planner_output_json, validation_error,
+                       provider_call_count, input_tokens, output_tokens, estimated_cost_usd, request_ids_json, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, 'VALID', ?, ?, NULL, ?, ?, ?, ?, ?, ?)""",
+                (
+                    plan_pk, qa_run_pk, plan.plan_version, plan.planner_mode, plan.planner_prompt_version,
+                    request_key_hash, plan_json, output_json, provider_call_count, input_tokens, output_tokens,
+                    estimated_cost_usd, json.dumps(list(request_ids), separators=(",", ":")), now,
+                ),
+            )
+            for item in plan.subquestions:
+                conn.execute(
+                    """INSERT INTO grounded_qa_subquestions(
+                           qa_subquestion_pk, qa_run_pk, qa_plan_pk, subquestion_id, position, kind, text,
+                           anchor_ids_json, operations_json, relation_types_json, status, coverage_state, created_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PLANNED', NULL, ?)""",
+                    (
+                        new_pk("qasubq"), qa_run_pk, plan_pk, item.subquestion_id, item.position, item.kind, item.text,
+                        json.dumps(list(item.anchor_ids), separators=(",", ":")),
+                        json.dumps(list(item.operations), separators=(",", ":")),
+                        json.dumps(list(item.relation_types), separators=(",", ":")), now,
+                    ),
+                )
+            stored = conn.execute("SELECT * FROM grounded_qa_plans WHERE qa_plan_pk=?", (plan_pk,)).fetchone()
+        return self._plan(stored)
+
+    def save_invalid_plan(
+        self, qa_run_pk: str, *, request_key_hash: str, plan_version: str, planner_mode: str,
+        planner_prompt_version: str, planner_output: dict | None, validation_error: str,
+        provider_call_count: int, input_tokens: int | None, output_tokens: int | None,
+        estimated_cost_usd: float | None, request_ids: tuple[str, ...],
+    ) -> StoredQAPlan:
+        now = utc_now_iso()
+        plan_pk = new_pk("qaplan")
+        output_json = None if planner_output is None else json.dumps(
+            planner_output, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        with transaction(self.db_path) as conn:
+            row = conn.execute("SELECT status FROM grounded_qa_runs WHERE qa_run_pk=?", (qa_run_pk,)).fetchone()
+            if row is None:
+                raise KeyError(f"Grounded Q&A run not found: {qa_run_pk}")
+            if row["status"] != "PREPARED":
+                raise RuntimeError(f"Grounded Q&A plan is immutable after PREPARED: {qa_run_pk}")
+            conn.execute(
+                """INSERT INTO grounded_qa_plans(
+                       qa_plan_pk, qa_run_pk, plan_version, planner_mode, planner_prompt_version,
+                       request_key_hash, validation_status, plan_json, planner_output_json, validation_error,
+                       provider_call_count, input_tokens, output_tokens, estimated_cost_usd, request_ids_json, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, 'INVALID', NULL, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    plan_pk, qa_run_pk, plan_version, planner_mode, planner_prompt_version, request_key_hash,
+                    output_json, validation_error[:4000], provider_call_count, input_tokens, output_tokens,
+                    estimated_cost_usd, json.dumps(list(request_ids), separators=(",", ":")), now,
+                ),
+            )
+            stored = conn.execute("SELECT * FROM grounded_qa_plans WHERE qa_plan_pk=?", (plan_pk,)).fetchone()
+        return self._plan(stored)
+
+    def load_plan(self, qa_run_pk: str) -> StoredQAPlan | None:
+        with open_connection(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM grounded_qa_plans WHERE qa_run_pk=?", (qa_run_pk,)).fetchone()
+        return None if row is None else self._plan(row)
+
+    def load_subquestions(self, qa_run_pk: str) -> tuple[StoredQASubquestion, ...]:
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM grounded_qa_subquestions WHERE qa_run_pk=? ORDER BY position", (qa_run_pk,)
+            ).fetchall()
+        return tuple(self._subquestion(row) for row in rows)
 
     def save_evidence(self, qa_run_pk: str, items: tuple[GroundedEvidenceItem, ...]) -> None:
         now = utc_now_iso()
@@ -234,6 +426,43 @@ class GroundedQAStore:
                     f"INSERT INTO grounded_qa_answer_units({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
                     tuple(data[c] for c in cols),
                 )
+            plan_row = conn.execute(
+                "SELECT * FROM grounded_qa_plans WHERE qa_run_pk=?",
+                (source.qa_run_pk,),
+            ).fetchone()
+            if plan_row is not None:
+                plan_data = dict(plan_row)
+                source_plan_pk = plan_data["qa_plan_pk"]
+                target_plan_pk = new_pk("qaplan")
+                plan_data["qa_plan_pk"] = target_plan_pk
+                plan_data["qa_run_pk"] = target_qa_run_pk
+                plan_data["provider_call_count"] = 0
+                plan_data["input_tokens"] = 0
+                plan_data["output_tokens"] = 0
+                plan_data["estimated_cost_usd"] = 0.0
+                plan_data["request_ids_json"] = "[]"
+                plan_data["created_at"] = now
+                cols = list(plan_data)
+                conn.execute(
+                    f"INSERT INTO grounded_qa_plans({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                    tuple(plan_data[c] for c in cols),
+                )
+                sub_rows = conn.execute(
+                    "SELECT * FROM grounded_qa_subquestions WHERE qa_run_pk=? ORDER BY position",
+                    (source.qa_run_pk,),
+                ).fetchall()
+                for sub_row in sub_rows:
+                    sub_data = dict(sub_row)
+                    sub_data["qa_subquestion_pk"] = new_pk("qasubq")
+                    sub_data["qa_run_pk"] = target_qa_run_pk
+                    sub_data["qa_plan_pk"] = target_plan_pk
+                    sub_data["created_at"] = now
+                    cols = list(sub_data)
+                    conn.execute(
+                        f"INSERT INTO grounded_qa_subquestions({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                        tuple(sub_data[c] for c in cols),
+                    )
+
             conn.execute(
                 """UPDATE grounded_qa_runs
                    SET status='COMPLETED', outcome=?, answer_text=?, reason=?, provider_call_count=0,

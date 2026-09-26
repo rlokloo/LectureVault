@@ -79,10 +79,10 @@ def _graph(tmp_path: Path, *, with_relation=True):
 
 def test_stage112_schema_v16_and_tables(tmp_path: Path):
     repo, *_ = _completed_resolution_fixture(tmp_path)
-    assert SCHEMA_VERSION == 20
+    assert SCHEMA_VERSION == 21
     conn = sqlite3.connect(repo.db_path)
     try:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "20"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "21"
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {
             "concept_graph_runs", "knowledge_concepts", "knowledge_concept_aliases",

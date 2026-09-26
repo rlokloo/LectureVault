@@ -161,9 +161,9 @@ def _build_graph_from_resolution(tmp_path: Path, repo, lecture, plan, report):
 
 def test_stage132_schema_v20_adds_grounded_qa_history_tables(tmp_path: Path):
     repo, *_ = _stage131._corpus(tmp_path, with_relation=False)
-    assert SCHEMA_VERSION == 20
+    assert SCHEMA_VERSION == 21
     with sqlite3.connect(repo.db_path) as conn:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "20"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "21"
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"grounded_qa_runs", "grounded_qa_evidence", "grounded_qa_answer_units"} <= tables
 
@@ -195,7 +195,7 @@ def test_stage132_v19_to_v20_upgrade_is_additive_and_preserves_search_corpus(tmp
 
     initialize_database(repo.db_path)
     with sqlite3.connect(repo.db_path) as conn:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "20"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "21"
         after = conn.execute(
             """SELECT search_corpus_run_pk, lecture_pk, graph_run_pk, resolution_run_pk,
                       resolved_note_run_pk, verification_run_pk, graph_artifact_sha256

@@ -170,7 +170,7 @@ def _processor(tmp_path: Path, repo, backend):
 
 
 def test_stage83_schema_v10_additive_and_v9_upgrade_preserves_claims(tmp_path: Path):
-    assert SCHEMA_VERSION == 20
+    assert SCHEMA_VERSION == 21
     db, _, _, claim_run_pk = _fixture(tmp_path)
     conn = sqlite3.connect(db)
     try:
@@ -189,7 +189,7 @@ def test_stage83_schema_v10_additive_and_v9_upgrade_preserves_claims(tmp_path: P
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     finally:
         conn.close()
-    assert version == "20"
+    assert version == "21"
     assert before == after == 7
     assert {"concept_grouping_runs", "concept_groups", "concept_group_memberships"}.issubset(tables)
 

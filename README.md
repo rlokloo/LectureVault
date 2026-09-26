@@ -469,3 +469,15 @@ lecturevault show-qa-run --qa-run-pk qarun_...
 Stage 13.2 upgrades the additive SQLite schema to v20. Existing Stage 13.1 search corpus rows and historical artifacts are preserved. The existing `lecturevault search` path remains provider-free and uses its read-only bootstrap; it does not initialize or migrate the database.
 
 See `APPLY_STAGE132.md` and `STAGE132_AUDIT.md`.
+
+## Stage 13.3.1 — Query Plan Foundation
+
+Stage 13.3.1 adds an auditable retrieval-plan layer in front of the existing Stage 13.2 grounded-answer path without yet changing evidence selection into multi-hop execution. Every new Q&A request first performs the provider-free Stage 13.1 seed retrieval. Simple single-anchor questions receive a deterministic plan with zero planner calls; comparison or multi-part questions may use a strict structured planner that can select only seed-anchor IDs and the closed LectureVault operation/relation vocabularies.
+
+Exact-repeat completed Stage 13.3.1 requests can reuse before retrieval planning, so repeated complex questions create a new history row with zero planner/answer/verifier provider calls. Planner output is non-evidentiary: only Stage 13.2 citation-eligible evidence can still support answer units.
+
+`lecturevault show-qa-run --qa-run-pk qarun_...` reconstructs the persisted plan mode/version, planner usage, and ordered subquestions before showing the existing answer/citation/grounding history. Invalid structured plans produce persisted `FAILED` runs and retain the planner usage/output needed for audit.
+
+Stage 13.3.1 upgrades the additive SQLite schema to v21. Existing Stage 13.2 Q&A rows are not rewritten. The v21 executor/comparison tables are created as empty forward-compatible audit structures; bounded graph traversal and comparison classification are implemented only in later Stage 13.3 slices.
+
+See `STAGE133_CONTRACT.md`, `STAGE133_IMPLEMENTATION_PLAN.md`, `APPLY_STAGE1331.md`, and `STAGE1331_AUDIT.md`.
