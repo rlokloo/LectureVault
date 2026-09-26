@@ -83,9 +83,9 @@ def _clone_without_relations(repo, graph, tmp_path: Path):
 
 def test_stage131_schema_v19_adds_search_corpus_tables(tmp_path: Path):
     repo, *_ = _graph(tmp_path, with_relation=False)
-    assert SCHEMA_VERSION == 19
+    assert SCHEMA_VERSION == 20
     with sqlite3.connect(repo.db_path) as conn:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "19"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "20"
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"search_corpus_runs", "search_corpus_memberships"} <= tables
 

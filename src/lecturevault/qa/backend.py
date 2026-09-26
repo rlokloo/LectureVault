@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+import time
+from typing import Any, Protocol
+
+from lecturevault.config import GroundedQAConfig
+
+from .models import AnswerUnit, GroundedContext
+
+
+ANSWER_PROMPT_VERSION = "stage132-grounded-answer-v1"
+VERIFY_PROMPT_VERSION = "stage132-grounding-verifier-v1"
+
+_ANSWER_SYSTEM = """You are LectureVault's grounded lecture Q&A engine.
+Use ONLY EVIDENCE_ITEMS supplied in INPUT_JSON. Never add outside knowledge, even if you know the answer.
+Citations must be exact citation_id values from EVIDENCE_ITEMS. Never cite HELD_SECTIONS.
+Do not treat AI enrichment as lecture evidence; it is intentionally absent from the allowed context.
+If different lectures describe a topic differently, preserve the lecture attribution and describe the difference instead of silently merging them.
+An accepted_warning is not a HOLD. If it materially affects the requested answer, state that it is an accepted resource-consistency warning.
+Return ANSWERED only when every answer unit is directly supported by its cited evidence.
+Return HELD only when a relevant HELD_SECTION prevents the requested claim from being safely answered.
+Return ABSTAINED when the allowed evidence is insufficient and no relevant HOLD is the reason.
+Keep answer units atomic enough that their citations clearly support them. Match the language of the user's question when practical."""
+
+_VERIFY_SYSTEM = """You are LectureVault's grounding verifier.
+Judge each answer unit ONLY against the exact cited evidence supplied in INPUT_JSON. Do not use outside knowledge.
+SUPPORTED means the cited evidence directly supports the entire answer unit, including qualifications and lecture attribution.
+UNSUPPORTED means any material part is absent, stronger than the evidence, contradicts the evidence, or improperly merges different lectures.
+Return one verdict for every unit position and no others."""
+
+_ANSWER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["outcome", "reason", "answer_units"],
+    "properties": {
+        "outcome": {"type": "string", "enum": ["ANSWERED", "HELD", "ABSTAINED"]},
+        "reason": {"type": ["string", "null"]},
+        "answer_units": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["text", "citations"],
+                "properties": {
+                    "text": {"type": "string"},
+                    "citations": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+    },
+}
+
+_VERIFY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["units"],
+    "properties": {
+        "units": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["position", "verdict", "rationale"],
+                "properties": {
+                    "position": {"type": "integer", "minimum": 1},
+                    "verdict": {"type": "string", "enum": ["SUPPORTED", "UNSUPPORTED"]},
+                    "rationale": {"type": "string"},
+                },
+            },
+        }
+    },
+}
+
+
+class GroundedQAError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class BackendCall:
+    payload: dict[str, Any]
+    provider_call_count: int
+    input_tokens: int | None
+    output_tokens: int | None
+    estimated_cost_usd: float | None
+    request_ids: tuple[str, ...]
+    latency_ms: int
+
+
+class GroundedQABackend(Protocol):
+    def generate(
+        self, *, question: str, context: GroundedContext,
+        repair_feedback: tuple[dict[str, Any], ...] | None = None,
+    ) -> BackendCall: ...
+
+    def verify(self, *, units: tuple[AnswerUnit, ...], context: GroundedContext) -> BackendCall: ...
+
+
+class OpenAIGroundedQABackend:
+    provider = "openai"
+
+    def __init__(self, *, config: GroundedQAConfig, client=None):
+        self.config = config
+        self._client = client
+
+    def _client_or_create(self):
+        if self._client is not None:
+            return self._client
+        api_key = os.getenv(self.config.api_key_env)
+        if not api_key:
+            raise GroundedQAError(f"Missing {self.config.api_key_env}. Put the key in .env or export it in the shell.")
+        try:
+            from openai import OpenAI
+        except ImportError as exc:  # pragma: no cover
+            raise GroundedQAError("OpenAI Python package is not installed") from exc
+        self._client = OpenAI(api_key=api_key, timeout=self.config.timeout_sec, max_retries=self.config.max_retries)
+        return self._client
+
+    @staticmethod
+    def _response_text(response) -> str:
+        text = getattr(response, "output_text", None)
+        if isinstance(text, str) and text.strip():
+            return text
+        if isinstance(response, dict) and isinstance(response.get("output_text"), str):
+            return response["output_text"]
+        raise GroundedQAError("OpenAI grounded Q&A response contained no output_text")
+
+    @staticmethod
+    def _usage(response) -> tuple[int | None, int | None]:
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return None, None
+        if isinstance(usage, dict):
+            return usage.get("input_tokens"), usage.get("output_tokens")
+        return getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None)
+
+    def _cost(self, input_tokens: int | None, output_tokens: int | None) -> float | None:
+        if input_tokens is None and output_tokens is None:
+            return None
+        return (
+            float(input_tokens or 0) / 1_000_000.0 * self.config.input_price_per_million_usd
+            + float(output_tokens or 0) / 1_000_000.0 * self.config.output_price_per_million_usd
+        )
+
+    def _call(self, *, system: str, payload: dict[str, Any], schema_name: str, schema: dict[str, Any]) -> BackendCall:
+        client = self._client_or_create()
+        started = time.monotonic()
+        try:
+            response = client.responses.create(
+                model=self.config.model,
+                store=False,
+                reasoning={"effort": self.config.reasoning_effort},
+                input=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": "INPUT_JSON:\n" + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))},
+                ],
+                text={"format": {"type": "json_schema", "name": schema_name, "strict": True, "schema": schema}},
+            )
+        except Exception as exc:
+            raise GroundedQAError(f"OpenAI grounded Q&A request failed: {exc}") from exc
+        latency_ms = int((time.monotonic() - started) * 1000)
+        try:
+            parsed = json.loads(self._response_text(response))
+        except Exception as exc:
+            raise GroundedQAError("OpenAI grounded Q&A output was not valid JSON") from exc
+        inp, out = self._usage(response)
+        req_id = getattr(response, "id", None)
+        return BackendCall(
+            payload=parsed,
+            provider_call_count=1,
+            input_tokens=inp,
+            output_tokens=out,
+            estimated_cost_usd=self._cost(inp, out),
+            request_ids=(str(req_id),) if req_id else (),
+            latency_ms=latency_ms,
+        )
+
+    def generate(
+        self, *, question: str, context: GroundedContext,
+        repair_feedback: tuple[dict[str, Any], ...] | None = None,
+    ) -> BackendCall:
+        payload = context.prompt_payload()
+        payload["answer_contract"] = {
+            "answer_prompt_version": ANSWER_PROMPT_VERSION,
+            "citation_rule": "Every ANSWERED answer unit must cite one or more exact EVIDENCE_ITEMS citation_id values.",
+        }
+        if repair_feedback:
+            payload["repair_feedback"] = list(repair_feedback)
+        return self._call(
+            system=_ANSWER_SYSTEM,
+            payload=payload,
+            schema_name="lecturevault_stage132_grounded_answer",
+            schema=_ANSWER_SCHEMA,
+        )
+
+    def verify(self, *, units: tuple[AnswerUnit, ...], context: GroundedContext) -> BackendCall:
+        by_id = {x.citation_id: x for x in context.evidence_items}
+        unit_payload = []
+        for pos, unit in enumerate(units, start=1):
+            unit_payload.append({
+                "position": pos,
+                "text": unit.text,
+                "citations": [by_id[c].prompt_payload() for c in unit.citations],
+            })
+        return self._call(
+            system=_VERIFY_SYSTEM,
+            payload={"question": context.question, "units": unit_payload, "verifier_version": VERIFY_PROMPT_VERSION},
+            schema_name="lecturevault_stage132_grounding_verification",
+            schema=_VERIFY_SCHEMA,
+        )

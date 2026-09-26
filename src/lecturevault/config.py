@@ -254,6 +254,24 @@ class ConceptGraphConfig:
 
 
 @dataclass(frozen=True)
+class GroundedQAConfig:
+    provider: str = "openai"
+    model: str = "gpt-5.6-terra"
+    api_key_env: str = "OPENAI_API_KEY"
+    timeout_sec: float = 180.0
+    max_retries: int = 2
+    reasoning_effort: str = "medium"
+    retrieval_limit: int = 8
+    max_evidence_items: int = 24
+    evidence_excerpt_chars: int = 900
+    max_context_chars: int = 24_000
+    repair_attempts: int = 1
+    input_price_per_million_usd: float = 2.0
+    output_price_per_million_usd: float = 12.0
+    pricing_version: str = "2026-09-26"
+
+
+@dataclass(frozen=True)
 class ObsidianConfig:
     enabled: bool = True
     vault_path: Path | None = None
@@ -290,6 +308,7 @@ class AppConfig:
     note_synthesis: NoteSynthesisConfig = field(default_factory=NoteSynthesisConfig)
     verification: VerificationConfig = field(default_factory=VerificationConfig)
     concept_graph: ConceptGraphConfig = field(default_factory=ConceptGraphConfig)
+    grounded_qa: GroundedQAConfig = field(default_factory=GroundedQAConfig)
     obsidian: ObsidianConfig = field(default_factory=ObsidianConfig)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
 
@@ -349,6 +368,7 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
     note_synthesis_raw = raw.get("note_synthesis", {})
     verification_raw = raw.get("verification", {})
     concept_graph_raw = raw.get("concept_graph", {})
+    grounded_qa_raw = raw.get("grounded_qa", {})
     obsidian_raw = raw.get("obsidian", {})
     transcription_raw = raw.get("transcription", {})
 
@@ -572,6 +592,22 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             input_price_per_million_usd=float(concept_graph_raw.get("input_price_per_million_usd", 2.0)),
             output_price_per_million_usd=float(concept_graph_raw.get("output_price_per_million_usd", 12.0)),
             pricing_version=str(concept_graph_raw.get("pricing_version", "2026-09-19")),
+        ),
+        grounded_qa=GroundedQAConfig(
+            provider=str(grounded_qa_raw.get("provider", "openai")),
+            model=str(grounded_qa_raw.get("model", "gpt-5.6-terra")),
+            api_key_env=str(grounded_qa_raw.get("api_key_env", "OPENAI_API_KEY")),
+            timeout_sec=float(grounded_qa_raw.get("timeout_sec", 180.0)),
+            max_retries=max(0, int(grounded_qa_raw.get("max_retries", 2))),
+            reasoning_effort=str(grounded_qa_raw.get("reasoning_effort", "medium")),
+            retrieval_limit=max(1, int(grounded_qa_raw.get("retrieval_limit", 8))),
+            max_evidence_items=max(1, int(grounded_qa_raw.get("max_evidence_items", 24))),
+            evidence_excerpt_chars=max(120, int(grounded_qa_raw.get("evidence_excerpt_chars", 900))),
+            max_context_chars=max(1000, int(grounded_qa_raw.get("max_context_chars", 24000))),
+            repair_attempts=max(0, int(grounded_qa_raw.get("repair_attempts", 1))),
+            input_price_per_million_usd=float(grounded_qa_raw.get("input_price_per_million_usd", 2.0)),
+            output_price_per_million_usd=float(grounded_qa_raw.get("output_price_per_million_usd", 12.0)),
+            pricing_version=str(grounded_qa_raw.get("pricing_version", "2026-09-26")),
         ),
         obsidian=ObsidianConfig(
             enabled=bool(obsidian_raw.get("enabled", True)),

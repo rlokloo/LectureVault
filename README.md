@@ -436,3 +436,36 @@ lecturevault search --course TSDA --term 2026F --query "잔차가 뭐야?"
 ```
 
 The corpus selector uses the latest completed pipeline for each lecture and records the graph/resolution/resolved-note/final-verification identities rather than the pipeline-run identity itself. Audit-only reruns that reuse the same immutable graph therefore reuse the same search corpus. Retrieval is provider-free and deterministic: exact English/Korean concept names and aliases are ranked first, then claim/summary lexical matches and verified relation context. One-hop graph expansion is restricted to the graph run selected by the corpus snapshot. Academic HOLD sections, lab procedure sections, and administrative sections remain searchable as separate channels; HOLD content is never used for verified graph traversal.
+
+## Stage 13.2 — Grounded Q&A
+
+Stage 13.2 answers questions only from the immutable Stage 13.1 search-corpus lineage. It reuses the deterministic retriever, then validates the selected final verification resolution before packing citation-eligible claim and relation evidence. AI enrichment is not an answer source, final HOLD sections are not cited, and accepted resource-consistency warnings remain distinct from HOLD.
+
+```bash
+lecturevault ask \
+  --course TSDA \
+  --term 2026F \
+  --question "잔차가 뭐야?"
+```
+
+Pin a specific corpus or lecture when needed:
+
+```bash
+lecturevault ask \
+  --search-corpus-run-pk searchcorpus_... \
+  --lecture-id TSDA-2026F-20260910-L01 \
+  --question "How was residual described in this lecture?"
+```
+
+Every request creates a Q&A history row. Identical completed contexts may reuse a prior answer with zero provider calls while preserving a new request record and `reused_from_qa_run_pk`. Use `--no-reuse` to force a new provider run.
+
+```bash
+lecturevault list-qa-runs --course TSDA --term 2026F
+lecturevault show-qa-run --qa-run-pk qarun_...
+```
+
+`ANSWERED` requires exact in-context citation IDs plus a separate grounding-verifier pass for every factual answer unit. `HELD` is reserved for relevant final-resolution HOLD evidence that prevents the requested claim. `ABSTAINED` means the permitted lecture evidence is insufficient; LectureVault does not fill the gap with general model knowledge. Provider/parsing/grounding failures are persisted as failed Q&A runs rather than being relabeled as abstentions.
+
+Stage 13.2 upgrades the additive SQLite schema to v20. Existing Stage 13.1 search corpus rows and historical artifacts are preserved. The existing `lecturevault search` path remains provider-free and uses its read-only bootstrap; it does not initialize or migrate the database.
+
+See `APPLY_STAGE132.md` and `STAGE132_AUDIT.md`.

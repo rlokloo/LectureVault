@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 
 SCHEMA_SQL = """
@@ -1065,6 +1065,92 @@ CREATE TABLE IF NOT EXISTS search_corpus_memberships (
     UNIQUE(search_corpus_run_pk, lecture_pk)
 );
 
+-- Stage 13.2 immutable grounded Q&A history. Every ask request receives its
+-- own run row, including requests that reuse a prior completed answer.
+CREATE TABLE IF NOT EXISTS grounded_qa_runs (
+    qa_run_pk TEXT PRIMARY KEY,
+    search_corpus_run_pk TEXT NOT NULL REFERENCES search_corpus_runs(search_corpus_run_pk) ON DELETE RESTRICT,
+    question TEXT NOT NULL CHECK (length(trim(question)) > 0),
+    lecture_id TEXT,
+    contract_version TEXT NOT NULL,
+    selector_version TEXT NOT NULL,
+    packer_version TEXT NOT NULL,
+    answer_prompt_version TEXT NOT NULL,
+    verifier_prompt_version TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    reasoning_effort TEXT NOT NULL,
+    cache_key_hash TEXT NOT NULL CHECK (length(cache_key_hash) = 64),
+    context_hash TEXT NOT NULL CHECK (length(context_hash) = 64),
+    context_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PREPARED', 'COMPLETED', 'FAILED')),
+    outcome TEXT CHECK (outcome IN ('ANSWERED', 'HELD', 'ABSTAINED')),
+    answer_text TEXT,
+    reason TEXT,
+    reused_from_qa_run_pk TEXT REFERENCES grounded_qa_runs(qa_run_pk) ON DELETE RESTRICT,
+    provider_call_count INTEGER NOT NULL DEFAULT 0 CHECK (provider_call_count >= 0),
+    input_tokens INTEGER CHECK (input_tokens IS NULL OR input_tokens >= 0),
+    output_tokens INTEGER CHECK (output_tokens IS NULL OR output_tokens >= 0),
+    estimated_cost_usd REAL CHECK (estimated_cost_usd IS NULL OR estimated_cost_usd >= 0),
+    request_ids_json TEXT NOT NULL DEFAULT '[]',
+    error_code TEXT,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    CHECK ((status = 'COMPLETED' AND outcome IS NOT NULL AND answer_text IS NOT NULL AND completed_at IS NOT NULL)
+        OR status <> 'COMPLETED'),
+    CHECK ((status = 'FAILED' AND error_code IS NOT NULL AND completed_at IS NOT NULL)
+        OR status <> 'FAILED')
+);
+
+CREATE TABLE IF NOT EXISTS grounded_qa_evidence (
+    qa_evidence_pk TEXT PRIMARY KEY,
+    qa_run_pk TEXT NOT NULL REFERENCES grounded_qa_runs(qa_run_pk) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position > 0),
+    citation_id TEXT NOT NULL,
+    item_type TEXT NOT NULL CHECK (item_type IN ('CLAIM', 'RELATION')),
+    channel TEXT NOT NULL,
+    lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
+    lecture_id TEXT NOT NULL,
+    graph_run_pk TEXT NOT NULL REFERENCES concept_graph_runs(graph_run_pk) ON DELETE RESTRICT,
+    resolution_run_pk TEXT NOT NULL REFERENCES verification_resolution_runs(resolution_run_pk) ON DELETE RESTRICT,
+    verification_run_pk TEXT NOT NULL REFERENCES verification_runs(verification_run_pk) ON DELETE RESTRICT,
+    section_pk TEXT NOT NULL REFERENCES note_concept_sections(section_pk) ON DELETE RESTRICT,
+    concept_id TEXT NOT NULL,
+    accepted_warning INTEGER NOT NULL CHECK (accepted_warning IN (0, 1)),
+    claim_pk TEXT NOT NULL REFERENCES atomic_claims(claim_pk) ON DELETE RESTRICT,
+    claim_id TEXT NOT NULL,
+    override_pk TEXT REFERENCES verification_resolution_overrides(override_pk) ON DELETE RESTRICT,
+    effective_claim_text TEXT NOT NULL CHECK (length(trim(effective_claim_text)) > 0),
+    evidence_pk TEXT NOT NULL REFERENCES claim_evidence_spans(evidence_pk) ON DELETE RESTRICT,
+    evidence_role TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    relation_pk TEXT REFERENCES knowledge_relations(relation_pk) ON DELETE RESTRICT,
+    relation_evidence_pk TEXT REFERENCES knowledge_relation_evidence(relation_evidence_pk) ON DELETE RESTRICT,
+    relation_type TEXT,
+    excerpt TEXT NOT NULL CHECK (length(excerpt) > 0),
+    locator_json TEXT,
+    snapshot_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(qa_run_pk, citation_id),
+    UNIQUE(qa_run_pk, position),
+    CHECK ((item_type = 'CLAIM' AND relation_pk IS NULL AND relation_evidence_pk IS NULL AND relation_type IS NULL)
+        OR (item_type = 'RELATION' AND relation_pk IS NOT NULL AND relation_evidence_pk IS NOT NULL AND relation_type IS NOT NULL))
+);
+
+CREATE TABLE IF NOT EXISTS grounded_qa_answer_units (
+    qa_answer_unit_pk TEXT PRIMARY KEY,
+    qa_run_pk TEXT NOT NULL REFERENCES grounded_qa_runs(qa_run_pk) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position > 0),
+    text TEXT NOT NULL CHECK (length(trim(text)) > 0),
+    citations_json TEXT NOT NULL,
+    grounding_verdict TEXT CHECK (grounding_verdict IS NULL OR grounding_verdict='SUPPORTED'),
+    grounding_rationale TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(qa_run_pk, position)
+);
+
 CREATE TABLE IF NOT EXISTS pipeline_runs (
     pipeline_run_pk TEXT PRIMARY KEY,
     lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
@@ -1136,6 +1222,16 @@ CREATE INDEX IF NOT EXISTS idx_search_corpus_course_created
     ON search_corpus_runs(course_pk, created_at);
 CREATE INDEX IF NOT EXISTS idx_search_corpus_members_run
     ON search_corpus_memberships(search_corpus_run_pk, lecture_pk);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_runs_corpus_created
+    ON grounded_qa_runs(search_corpus_run_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_runs_cache
+    ON grounded_qa_runs(cache_key_hash, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_evidence_run_position
+    ON grounded_qa_evidence(qa_run_pk, position);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_evidence_provenance
+    ON grounded_qa_evidence(graph_run_pk, section_pk, claim_pk, evidence_pk);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_answer_units_run_position
+    ON grounded_qa_answer_units(qa_run_pk, position);
 
 CREATE INDEX IF NOT EXISTS idx_pipeline_runs_lecture_created
     ON pipeline_runs(lecture_pk, created_at);

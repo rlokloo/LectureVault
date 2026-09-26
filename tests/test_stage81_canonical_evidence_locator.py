@@ -143,7 +143,7 @@ def _setup(tmp_path: Path):
 
 
 def test_stage81_locator_loads_pinned_canonical_and_exact_segment_offsets(tmp_path: Path):
-    assert SCHEMA_VERSION == 19
+    assert SCHEMA_VERSION == 20
     repo, _, canonical, run, whole_text = _setup(tmp_path)
     locator = CanonicalEvidenceLocator.from_extraction_run(repository=repo, run_pk=run.run_pk)
 

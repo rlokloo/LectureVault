@@ -50,6 +50,9 @@ from lecturevault.pipeline.orchestrator import (
 )
 from lecturevault.search.corpus import SearchCorpusBuilder
 from lecturevault.search.retrieval import SearchRetriever
+from lecturevault.qa.backend import OpenAIGroundedQABackend
+from lecturevault.qa.service import GroundedQAService
+from lecturevault.qa.store import GroundedQAStore
 from lecturevault.pipeline.factory import create_default_pipeline_executor
 from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
@@ -1923,6 +1926,126 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ask(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    if args.search_corpus_run_pk:
+        corpus = repo.get_search_corpus_run(args.search_corpus_run_pk)
+        if corpus is None or corpus.status != "COMPLETED":
+            raise KeyError(f"Completed search corpus not found: {args.search_corpus_run_pk}")
+    else:
+        if not args.course or not args.term:
+            raise ValueError("ask requires --course and --term unless --search-corpus-run-pk is provided")
+        course = repo.get_course(args.course, args.term)
+        if course is None:
+            raise KeyError(f"Course not found: {args.course}/{args.term}")
+        corpus = repo.get_latest_completed_search_corpus(course.course_pk)
+        if corpus is None:
+            raise RuntimeError("No completed search corpus found; run build-search-corpus first")
+
+    backend = OpenAIGroundedQABackend(config=app_config.grounded_qa)
+    result = GroundedQAService(
+        repository=repo, config=app_config.grounded_qa, backend=backend,
+    ).ask(
+        search_corpus_run_pk=corpus.search_corpus_run_pk,
+        question=args.question,
+        lecture_id=args.lecture_id,
+        reuse=not args.no_reuse,
+    )
+    print(f"qa_run_pk={result.qa_run_pk}")
+    print(f"search_corpus_run_pk={result.search_corpus_run_pk}")
+    print(f"outcome={result.outcome}")
+    print(f"reused={str(result.reused).lower()}")
+    print(f"reused_from_qa_run_pk={result.reused_from_qa_run_pk or ''}")
+    print(f"provider_call_count={result.provider_call_count}")
+    print(f"input_tokens={'' if result.input_tokens is None else result.input_tokens}")
+    print(f"output_tokens={'' if result.output_tokens is None else result.output_tokens}")
+    print(f"estimated_cost_usd={'' if result.estimated_cost_usd is None else f'{result.estimated_cost_usd:.6f}'}")
+    print("answer:")
+    print(result.answer_text)
+    if result.reason:
+        print(f"reason={result.reason}")
+    used = {c for unit in result.answer_units for c in unit.citations}
+    for item in result.evidence_items:
+        if item.citation_id not in used:
+            continue
+        relation = (
+            f"|relation_pk={item.relation_pk}|relation_evidence_pk={item.relation_evidence_pk}"
+            if item.item_type == "RELATION" else ""
+        )
+        print(
+            f"citation={item.citation_id}|type={item.item_type}|lecture_id={item.lecture_id}|"
+            f"graph_run_pk={item.graph_run_pk}|section_pk={item.section_pk}|claim_pk={item.claim_pk}|"
+            f"evidence_pk={item.evidence_pk}{relation}|source={item.source_type}|excerpt={item.excerpt}"
+        )
+    return 0
+
+
+def cmd_list_qa_runs(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap_read_only(args.config, args.courses)
+    if bool(args.course) != bool(args.term):
+        raise ValueError("list-qa-runs requires --course and --term together")
+    course_pk = None
+    if args.course:
+        course = repo.get_course(args.course, args.term)
+        if course is None:
+            raise KeyError(f"Course not found: {args.course}/{args.term}")
+        course_pk = course.course_pk
+    rows = GroundedQAStore(repo.db_path).list_runs(course_pk=course_pk, limit=args.limit)
+    for run in rows:
+        print(
+            f"qa_run_pk={run.qa_run_pk}|search_corpus_run_pk={run.search_corpus_run_pk}|"
+            f"status={run.status}|outcome={run.outcome or ''}|lecture_id={run.lecture_id or ''}|"
+            f"reused_from_qa_run_pk={run.reused_from_qa_run_pk or ''}|provider_calls={run.provider_call_count}|"
+            f"created_at={run.created_at}"
+        )
+    return 0
+
+
+def cmd_show_qa_run(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap_read_only(args.config, args.courses)
+    store = GroundedQAStore(repo.db_path)
+    run = store.get_run(args.qa_run_pk)
+    if run is None:
+        raise KeyError(f"Grounded Q&A run not found: {args.qa_run_pk}")
+    print(f"qa_run_pk={run.qa_run_pk}")
+    print(f"search_corpus_run_pk={run.search_corpus_run_pk}")
+    print(f"status={run.status}")
+    print(f"outcome={run.outcome or ''}")
+    print(f"lecture_id={run.lecture_id or ''}")
+    print(f"reused_from_qa_run_pk={run.reused_from_qa_run_pk or ''}")
+    print(f"provider_call_count={run.provider_call_count}")
+    print(f"created_at={run.created_at}")
+    print(f"completed_at={run.completed_at or ''}")
+    if run.status == "FAILED":
+        print(f"error_code={run.error_code or ''}")
+        print(f"error_message={run.error_message or ''}")
+        return 0
+    result = store.load_result(run.qa_run_pk)
+    print("answer:")
+    print(result.answer_text)
+    if result.reason:
+        print(f"reason={result.reason}")
+    used = {c for unit in result.answer_units for c in unit.citations}
+    for item in result.evidence_items:
+        if item.citation_id not in used:
+            continue
+        relation = (
+            f"|relation_pk={item.relation_pk}|relation_evidence_pk={item.relation_evidence_pk}"
+            if item.item_type == "RELATION" else ""
+        )
+        print(
+            f"citation={item.citation_id}|type={item.item_type}|lecture_id={item.lecture_id}|"
+            f"graph_run_pk={item.graph_run_pk}|section_pk={item.section_pk}|claim_pk={item.claim_pk}|"
+            f"evidence_pk={item.evidence_pk}{relation}|source={item.source_type}|excerpt={item.excerpt}"
+        )
+    for position, unit in enumerate(result.answer_units, start=1):
+        print(
+            f"answer_unit={position}|grounding_verdict={unit.grounding_verdict or ''}|"
+            f"grounding_rationale={unit.grounding_rationale or ''}"
+        )
+    return 0
+
+
 def cmd_list_canonical_transcripts(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap(args.config, args.courses)
     lecture = repo.get_lecture(args.lecture_id)
@@ -2803,6 +2926,34 @@ def build_parser() -> argparse.ArgumentParser:
     search_cmd.add_argument("--query", required=True)
     search_cmd.add_argument("--limit", type=int, default=10)
     search_cmd.set_defaults(func=cmd_search)
+
+    ask_cmd = sub.add_parser(
+        "ask",
+        help="Answer from Stage 13.1 corpus evidence with Stage 13.2 grounding and exact citations",
+    )
+    ask_cmd.add_argument("--course")
+    ask_cmd.add_argument("--term")
+    ask_cmd.add_argument("--search-corpus-run-pk")
+    ask_cmd.add_argument("--lecture-id")
+    ask_cmd.add_argument("--question", required=True)
+    ask_cmd.add_argument("--no-reuse", action="store_true", help="Force a new provider call instead of reusing an identical completed grounded answer")
+    ask_cmd.set_defaults(func=cmd_ask)
+
+    list_qa_cmd = sub.add_parser(
+        "list-qa-runs",
+        help="List persisted Stage 13.2 grounded Q&A history without mutating the database",
+    )
+    list_qa_cmd.add_argument("--course")
+    list_qa_cmd.add_argument("--term")
+    list_qa_cmd.add_argument("--limit", type=int, default=50)
+    list_qa_cmd.set_defaults(func=cmd_list_qa_runs)
+
+    show_qa_cmd = sub.add_parser(
+        "show-qa-run",
+        help="Show one persisted Stage 13.2 answer, grounding result, and exact evidence citations",
+    )
+    show_qa_cmd.add_argument("--qa-run-pk", required=True)
+    show_qa_cmd.set_defaults(func=cmd_show_qa_run)
 
     list_canonical = sub.add_parser(
         "list-canonical-transcripts",
