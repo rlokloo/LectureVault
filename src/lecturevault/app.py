@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 from datetime import date
+import json
 from pathlib import Path
 import logging
 import sys
@@ -1960,6 +1961,16 @@ def cmd_ask(args: argparse.Namespace) -> int:
     print(f"input_tokens={'' if result.input_tokens is None else result.input_tokens}")
     print(f"output_tokens={'' if result.output_tokens is None else result.output_tokens}")
     print(f"estimated_cost_usd={'' if result.estimated_cost_usd is None else f'{result.estimated_cost_usd:.6f}'}")
+    metrics = GroundedQAStore(repo.db_path).coverage_metrics(result.qa_run_pk)
+    if metrics.subquestion_count:
+        print(
+            f"coverage={metrics.coverage}|subquestions={metrics.subquestion_count}|"
+            f"covered={metrics.covered_subquestion_count}|"
+            f"subquestion_coverage={metrics.subquestion_coverage:.6f}|"
+            f"factual_answer_units={metrics.factual_answer_unit_count}|"
+            f"supported_answer_units={metrics.supported_answer_unit_count}|"
+            f"citation_coverage={metrics.citation_coverage:.6f}"
+        )
     print("answer:")
     print(result.answer_text)
     if result.reason:
@@ -2037,6 +2048,29 @@ def cmd_show_qa_run(args: argparse.Namespace) -> int:
                 f"retrieval_step={step.position}|operation={step.operation_type}|hop={step.hop_depth}|"
                 f"graph_run_pk={step.graph_run_pk or ''}|input={step.input_json}|result={step.result_json}"
             )
+        for comparison in store.load_comparisons(run.qa_run_pk):
+            scope = json.loads(comparison.scope_json)
+            print(
+                f"comparison={comparison.qa_comparison_pk}|scope={comparison.scope_type}|"
+                f"class={comparison.variation_class}|subquestion={scope.get('subquestion_id', '')}|"
+                f"analyzer_prompt_version={scope.get('analyzer_prompt_version', '')}|"
+                f"provider_calls={scope.get('provider_call_count', 0)}|rationale={comparison.rationale}"
+            )
+            for item in store.load_comparison_evidence(comparison.qa_comparison_pk):
+                print(
+                    f"comparison_evidence={comparison.qa_comparison_pk}|side={item.side_label}|"
+                    f"citation={item.citation_id}"
+                )
+        metrics = store.coverage_metrics(run.qa_run_pk)
+        if metrics.subquestion_count:
+            print(
+                f"coverage={metrics.coverage}|subquestions={metrics.subquestion_count}|"
+                f"covered={metrics.covered_subquestion_count}|"
+                f"subquestion_coverage={metrics.subquestion_coverage:.6f}|"
+                f"factual_answer_units={metrics.factual_answer_unit_count}|"
+                f"supported_answer_units={metrics.supported_answer_unit_count}|"
+                f"citation_coverage={metrics.citation_coverage:.6f}"
+            )
     if run.status == "FAILED":
         print(f"error_code={run.error_code or ''}")
         print(f"error_message={run.error_message or ''}")
@@ -2062,6 +2096,7 @@ def cmd_show_qa_run(args: argparse.Namespace) -> int:
     for position, unit in enumerate(result.answer_units, start=1):
         print(
             f"answer_unit={position}|grounding_verdict={unit.grounding_verdict or ''}|"
+            f"subquestions={json.dumps(list(unit.subquestion_ids), ensure_ascii=False, separators=(',', ':'))}|"
             f"grounding_rationale={unit.grounding_rationale or ''}"
         )
     return 0

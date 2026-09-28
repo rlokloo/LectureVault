@@ -491,3 +491,7 @@ The executor can fetch full section evidence for planned anchors, validate relat
 Stage 13.3.2 bumps LectureVault to 0.26.0 while retaining SQLite schema v21 because the retrieval-step tables were introduced additively in Stage 13.3.1. Cross-lecture variation classification and COMPLETE/PARTIAL/NONE coverage remain deferred to Stage 13.3.3.
 
 See `STAGE133_CONTRACT.md`, `APPLY_STAGE1332.md`, and `STAGE1332_AUDIT.md`.
+
+## Stage 13.3.3 — Cross-Lecture Comparison & Coverage
+
+Stage 13.3.3 bumps LectureVault to 0.27.0 while retaining SQLite schema v21. It adds grounded comparison analysis with `NO_MATERIAL_DIFFERENCE`, `COMPATIBLE_VARIATION`, `DIFFERENT_EMPHASIS`, and `UNRESOLVED_CONFLICT`; exact comparison-evidence bindings; subquestion-aware answer-unit bindings; and `COMPLETE` / `PARTIAL` / `NONE` coverage reporting. Comparison classifications remain analytical metadata and do not replace Stage 10.3 HOLD or lecture evidence. Comparative answer units must cite evidence from every validated comparison side.

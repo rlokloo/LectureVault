@@ -11,7 +11,7 @@ PLAN_VERSION = "stage1331-retrieval-plan-v1"
 PLANNER_PROMPT_VERSION = "stage1331-query-planner-v1"
 REQUEST_KEY_VERSION = "stage1331-request-key-v1"
 EXECUTOR_VERSION = "stage1332-retrieval-executor-v1"
-COMPARISON_VERSION = "stage1331-comparison-placeholder-v1"
+COMPARISON_VERSION = "stage1333-comparison-v1"
 
 PLANNER_MODES = ("DETERMINISTIC", "STRUCTURED_MODEL")
 SUBQUESTION_KINDS = (

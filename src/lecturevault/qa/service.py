@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 import re
@@ -14,11 +15,16 @@ from .backend import (
     GroundedQABackend,
     GroundedQAError,
 )
+from .comparison import (
+    COMPARISON_VERSION,
+    build_comparison_requests,
+    validate_comparison_call,
+)
 from .evidence import GroundedEvidenceSelector, PACKER_VERSION, SELECTOR_VERSION
 from .executor import MultiHopRetrievalExecutor
-from .models import AnswerUnit, GroundedContext, GroundedQAResult
+from .models import AnswerUnit, ComparisonAssessment, GroundedContext, GroundedQAResult
 from .planning import (
-    COMPARISON_VERSION, EXECUTOR_VERSION, PLAN_VERSION, PLANNER_PROMPT_VERSION,
+    EXECUTOR_VERSION, PLAN_VERSION, PLANNER_PROMPT_VERSION,
     REQUEST_KEY_VERSION, build_seed_catalog, deterministic_plan, needs_structured_planner,
     normalize_question, validate_structured_plan,
 )
@@ -26,7 +32,7 @@ from .store import GroundedQAStore
 
 
 CONTRACT_VERSION = "stage132-grounded-qa-v1"
-QUERY_PLAN_CONTRACT_VERSION = "stage1332-multihop-retrieval-v1"
+QUERY_PLAN_CONTRACT_VERSION = "stage1333-comparison-coverage-v1"
 
 
 def _hash(value) -> str:
@@ -119,7 +125,10 @@ class GroundedQAService:
         )
 
     @staticmethod
-    def _validate_answer_payload(payload: dict, context: GroundedContext) -> tuple[str, str | None, tuple[AnswerUnit, ...]]:
+    def _validate_answer_payload(
+        payload: dict, context: GroundedContext, plan,
+        comparisons: tuple[ComparisonAssessment, ...],
+    ) -> tuple[str, str | None, tuple[AnswerUnit, ...]]:
         if not isinstance(payload, dict):
             raise GroundedQAError("Grounded answer payload must be an object")
         outcome = str(payload.get("outcome", "")).strip().upper()
@@ -131,6 +140,8 @@ class GroundedQAService:
         if not isinstance(raw_units, list):
             raise GroundedQAError("answer_units must be an array")
         allowed = {x.citation_id for x in context.evidence_items}
+        valid_subquestions = {item.subquestion_id: item for item in plan.subquestions}
+        comparisons_by_subquestion = {item.subquestion_id: item for item in comparisons}
         units: list[AnswerUnit] = []
         for raw in raw_units:
             if not isinstance(raw, dict):
@@ -142,7 +153,57 @@ class GroundedQAService:
             ids = tuple(dict.fromkeys(str(x).strip() for x in citations if str(x).strip()))
             if any(x not in allowed for x in ids):
                 raise GroundedQAError("Answer contains a citation outside the packed evidence context")
-            units.append(AnswerUnit(text=text, citations=ids))
+            raw_subquestion_ids = raw.get("subquestion_ids")
+            if raw_subquestion_ids is None:
+                if len(plan.subquestions) != 1:
+                    raise GroundedQAError("Multi-subquestion answers must bind every unit to subquestion_ids")
+                subquestion_ids = (plan.subquestions[0].subquestion_id,)
+            elif not isinstance(raw_subquestion_ids, list):
+                raise GroundedQAError("subquestion_ids must be an array")
+            else:
+                subquestion_ids = tuple(
+                    dict.fromkeys(str(value).strip() for value in raw_subquestion_ids if str(value).strip())
+                )
+                if not subquestion_ids:
+                    raise GroundedQAError("Every factual answer unit requires a subquestion binding")
+            if any(value not in valid_subquestions for value in subquestion_ids):
+                raise GroundedQAError("Answer unit referenced an unknown subquestion ID")
+            declared_comparative = bool(raw.get("is_comparative", False))
+            comparison_subquestion_ids = tuple(
+                subquestion_id
+                for subquestion_id in subquestion_ids
+                if valid_subquestions[subquestion_id].kind in {"COMPARE_LECTURES", "COMPARE_CONCEPTS"}
+            )
+            assessed_comparison_ids = tuple(
+                subquestion_id
+                for subquestion_id in comparison_subquestion_ids
+                if subquestion_id in comparisons_by_subquestion
+            )
+            if declared_comparative and not assessed_comparison_ids:
+                raise GroundedQAError(
+                    "Answer unit marked comparative without a validated comparison assessment"
+                )
+            # A comparison subquestion becomes comparative only after the comparison
+            # analyzer has produced a validated multi-side assessment. This preserves
+            # backward compatibility for older plans that used COMPARE_* as a retrieval
+            # label but never had enough evidence sides to create an assessment.
+            is_comparative = bool(assessed_comparison_ids)
+            if is_comparative:
+                for subquestion_id in assessed_comparison_ids:
+                    assessment = comparisons_by_subquestion[subquestion_id]
+                    for side_label, side_citations in assessment.sides:
+                        if not set(ids).intersection(side_citations):
+                            raise GroundedQAError(
+                                f"Comparative answer unit omitted evidence for side {side_label}"
+                            )
+            units.append(
+                AnswerUnit(
+                    text=text,
+                    citations=ids,
+                    subquestion_ids=subquestion_ids,
+                    is_comparative=is_comparative,
+                )
+            )
         if outcome == "ANSWERED":
             if not units or any(not x.citations for x in units):
                 raise GroundedQAError("ANSWERED requires at least one fully cited answer unit")
@@ -182,12 +243,51 @@ class GroundedQAService:
         return tuple(by_pos[i] for i in range(1, len(units) + 1))
 
     @staticmethod
-    def _answer_text(units: tuple[AnswerUnit, ...], *, outcome: str, reason: str | None, korean: bool) -> str:
+    def _coverage_states(
+        plan, units: tuple[AnswerUnit, ...],
+        comparisons: tuple[ComparisonAssessment, ...] = (),
+    ) -> dict[str, str]:
+        comparison_ids = {item.subquestion_id for item in comparisons}
+        covered: set[str] = set()
+        for unit in units:
+            for subquestion_id in unit.subquestion_ids:
+                subquestion = next(
+                    (item for item in plan.subquestions if item.subquestion_id == subquestion_id),
+                    None,
+                )
+                if subquestion is None:
+                    continue
+                if subquestion.kind in {"COMPARE_LECTURES", "COMPARE_CONCEPTS"}:
+                    if subquestion_id in comparison_ids and unit.is_comparative:
+                        covered.add(subquestion_id)
+                else:
+                    covered.add(subquestion_id)
+        return {
+            subquestion.subquestion_id: (
+                "COMPLETE" if subquestion.subquestion_id in covered else "NONE"
+            )
+            for subquestion in plan.subquestions
+        }
+
+    @staticmethod
+    def _answer_text(
+        units: tuple[AnswerUnit, ...], *, outcome: str, reason: str | None, korean: bool,
+        uncovered_subquestions: tuple[tuple[str, str], ...] = (),
+    ) -> str:
         if units:
-            return "\n".join(
+            text = "\n".join(
                 f"{u.text} " + " ".join(f"[{c}]" for c in u.citations)
                 for u in units
             )
+            if uncovered_subquestions:
+                labels = ", ".join(f"{subquestion_id} ({question})" for subquestion_id, question in uncovered_subquestions)
+                notice = (
+                    f"제공된 강의 근거만으로 완전히 답하지 못한 하위 질문: {labels}"
+                    if korean
+                    else f"Subquestions not fully covered by the provided lecture evidence: {labels}"
+                )
+                text += "\n" + notice
+            return text
         if outcome == "HELD":
             return ("관련 강의 근거가 HOLD 상태이므로 현재 근거만으로는 답변을 확정하지 않습니다."
                     if korean else "Relevant lecture evidence is on HOLD, so the answer is not asserted from the current evidence.")
@@ -332,6 +432,61 @@ class GroundedQAService:
                 raise
             raise GroundedQAError(f"Multi-hop retrieval execution failed: {exc}") from exc
 
+        self.store.save_evidence(run.qa_run_pk, context.evidence_items)
+
+        comparison_calls = 0
+        comparison_input_tokens: int | None = None
+        comparison_output_tokens: int | None = None
+        comparison_cost: float | None = 0.0
+        comparison_request_ids: tuple[str, ...] = ()
+        comparisons: tuple[ComparisonAssessment, ...] = ()
+        compare_fn = getattr(self.backend, "compare", None)
+        if context.evidence_items and callable(compare_fn):
+            try:
+                assessments: list[ComparisonAssessment] = []
+                for comparison_request in build_comparison_requests(
+                    plan=plan, catalog=catalog, context=context,
+                ):
+                    call = compare_fn(request=comparison_request)
+                    comparison_calls += call.provider_call_count
+                    comparison_input_tokens = _sum_optional(comparison_input_tokens, call.input_tokens)
+                    comparison_output_tokens = _sum_optional(comparison_output_tokens, call.output_tokens)
+                    if call.estimated_cost_usd is not None:
+                        comparison_cost = float(comparison_cost or 0.0) + call.estimated_cost_usd
+                    comparison_request_ids += call.request_ids
+                    assessment = validate_comparison_call(request=comparison_request, call=call)
+                    assessments.append(assessment)
+                    self.store.save_comparisons(run.qa_run_pk, (assessment,))
+                comparisons = tuple(assessments)
+            except Exception as exc:
+                self.store.fail_run(
+                    run.qa_run_pk,
+                    error_code="COMPARISON_ANALYSIS_FAILED",
+                    error_message=str(exc),
+                    provider_call_count=planner_calls + comparison_calls,
+                    input_tokens=_sum_optional(planner_input_tokens, comparison_input_tokens),
+                    output_tokens=_sum_optional(planner_output_tokens, comparison_output_tokens),
+                    estimated_cost_usd=float(planner_cost or 0.0) + float(comparison_cost or 0.0),
+                    request_ids=planner_request_ids + comparison_request_ids,
+                )
+                if isinstance(exc, GroundedQAError):
+                    raise
+                raise GroundedQAError(f"Comparison analysis failed: {exc}") from exc
+
+        subquestion_statuses = dict(execution.subquestion_statuses)
+        context = replace(
+            context,
+            query_plan=plan.prompt_payload(),
+            subquestions=tuple(
+                {
+                    **subquestion.prompt_payload(),
+                    "status": subquestion_statuses.get(subquestion.subquestion_id, "UNRESOLVED"),
+                }
+                for subquestion in plan.subquestions
+            ),
+            comparisons=comparisons,
+        )
+
         cache_key, final_context_hash, final_context_payload = self._final_identity(context=context, plan=plan)
         self.store.update_prepared_identity(
             run.qa_run_pk,
@@ -339,8 +494,6 @@ class GroundedQAService:
             context_hash=final_context_hash,
             context_payload=final_context_payload,
         )
-
-        self.store.save_evidence(run.qa_run_pk, context.evidence_items)
         korean = _is_korean(question)
 
         if not context.evidence_items:
@@ -353,18 +506,20 @@ class GroundedQAService:
             text = self._answer_text((), outcome=outcome, reason=reason, korean=korean)
             self.store.complete_run(
                 run.qa_run_pk, outcome=outcome, answer_text=text, reason=reason, answer_units=(),
-                provider_call_count=planner_calls,
-                input_tokens=planner_input_tokens if planner_input_tokens is not None else 0,
-                output_tokens=planner_output_tokens if planner_output_tokens is not None else 0,
-                estimated_cost_usd=float(planner_cost or 0.0), request_ids=planner_request_ids,
+                provider_call_count=planner_calls + comparison_calls,
+                input_tokens=_sum_optional(planner_input_tokens, comparison_input_tokens) or 0,
+                output_tokens=_sum_optional(planner_output_tokens, comparison_output_tokens) or 0,
+                estimated_cost_usd=float(planner_cost or 0.0) + float(comparison_cost or 0.0),
+                request_ids=planner_request_ids + comparison_request_ids,
+                coverage_states={subquestion.subquestion_id: "NONE" for subquestion in plan.subquestions},
             )
             return self.store.load_result(run.qa_run_pk)
 
-        calls = planner_calls
-        in_tokens: int | None = planner_input_tokens
-        out_tokens: int | None = planner_output_tokens
-        cost: float | None = planner_cost
-        request_ids: tuple[str, ...] = planner_request_ids
+        calls = planner_calls + comparison_calls
+        in_tokens: int | None = _sum_optional(planner_input_tokens, comparison_input_tokens)
+        out_tokens: int | None = _sum_optional(planner_output_tokens, comparison_output_tokens)
+        cost: float | None = float(planner_cost or 0.0) + float(comparison_cost or 0.0)
+        request_ids: tuple[str, ...] = planner_request_ids + comparison_request_ids
         feedback = None
         try:
             for attempt in range(self.config.repair_attempts + 1):
@@ -375,13 +530,16 @@ class GroundedQAService:
                 if generated.estimated_cost_usd is not None:
                     cost = float(cost or 0.0) + generated.estimated_cost_usd
                 request_ids += generated.request_ids
-                outcome, reason, units = self._validate_answer_payload(generated.payload, context)
+                outcome, reason, units = self._validate_answer_payload(
+                    generated.payload, context, plan, comparisons,
+                )
                 if not units:
                     text = self._answer_text(units, outcome=outcome, reason=reason, korean=korean)
                     self.store.complete_run(
                         run.qa_run_pk, outcome=outcome, answer_text=text, reason=reason, answer_units=units,
                         provider_call_count=calls, input_tokens=in_tokens, output_tokens=out_tokens,
                         estimated_cost_usd=cost, request_ids=request_ids,
+                        coverage_states={subquestion.subquestion_id: "NONE" for subquestion in plan.subquestions},
                     )
                     return self.store.load_result(run.qa_run_pk)
 
@@ -399,16 +557,28 @@ class GroundedQAService:
                         AnswerUnit(
                             text=unit.text,
                             citations=unit.citations,
+                            subquestion_ids=unit.subquestion_ids,
+                            is_comparative=unit.is_comparative,
                             grounding_verdict=verdict["verdict"],
                             grounding_rationale=verdict["rationale"],
                         )
                         for unit, verdict in zip(units, verdicts, strict=True)
                     )
-                    text = self._answer_text(units, outcome=outcome, reason=reason, korean=korean)
+                    coverage_states = self._coverage_states(plan, verified_units, comparisons)
+                    uncovered = tuple(
+                        (subquestion.subquestion_id, subquestion.text)
+                        for subquestion in plan.subquestions
+                        if coverage_states[subquestion.subquestion_id] == "NONE"
+                    )
+                    text = self._answer_text(
+                        units, outcome=outcome, reason=reason, korean=korean,
+                        uncovered_subquestions=uncovered,
+                    )
                     self.store.complete_run(
                         run.qa_run_pk, outcome=outcome, answer_text=text, reason=reason, answer_units=verified_units,
                         provider_call_count=calls, input_tokens=in_tokens, output_tokens=out_tokens,
                         estimated_cost_usd=cost, request_ids=request_ids,
+                        coverage_states=coverage_states,
                     )
                     return self.store.load_result(run.qa_run_pk)
                 feedback = tuple(

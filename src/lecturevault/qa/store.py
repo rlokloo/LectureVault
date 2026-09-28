@@ -7,7 +7,13 @@ from pathlib import Path
 from lecturevault.db.connection import open_connection, transaction
 from lecturevault.db.repository import new_pk, utc_now_iso
 
-from .models import AnswerUnit, GroundedContext, GroundedEvidenceItem, GroundedQAResult
+from .models import (
+    AnswerUnit,
+    ComparisonAssessment,
+    GroundedContext,
+    GroundedEvidenceItem,
+    GroundedQAResult,
+)
 from .planning import RetrievalPlan
 
 
@@ -95,6 +101,38 @@ class StoredQARetrievalStep:
     created_at: str
 
 
+@dataclass(frozen=True)
+class StoredQAComparison:
+    qa_comparison_pk: str
+    qa_run_pk: str
+    scope_type: str
+    variation_class: str
+    scope_json: str
+    rationale: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class StoredQAComparisonEvidence:
+    qa_comparison_evidence_pk: str
+    qa_comparison_pk: str
+    qa_evidence_pk: str
+    side_label: str
+    created_at: str
+    citation_id: str
+
+
+@dataclass(frozen=True)
+class QACoverageMetrics:
+    coverage: str
+    subquestion_count: int
+    covered_subquestion_count: int
+    subquestion_coverage: float
+    factual_answer_unit_count: int
+    supported_answer_unit_count: int
+    citation_coverage: float
+
+
 class GroundedQAStore:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
@@ -114,6 +152,10 @@ class GroundedQAStore:
     @staticmethod
     def _retrieval_step(row) -> StoredQARetrievalStep:
         return StoredQARetrievalStep(**dict(row))
+
+    @staticmethod
+    def _comparison(row) -> StoredQAComparison:
+        return StoredQAComparison(**dict(row))
 
     def find_reusable_request(self, request_key_hash: str) -> StoredQARun | None:
         with open_connection(self.db_path) as conn:
@@ -385,11 +427,94 @@ class GroundedQAStore:
                     ),
                 )
 
+    def save_comparisons(
+        self, qa_run_pk: str, assessments: tuple[ComparisonAssessment, ...],
+    ) -> None:
+        if not assessments:
+            return
+        now = utc_now_iso()
+        with transaction(self.db_path) as conn:
+            status = conn.execute(
+                "SELECT status FROM grounded_qa_runs WHERE qa_run_pk=?", (qa_run_pk,)
+            ).fetchone()
+            if status is None:
+                raise KeyError(f"Grounded Q&A run not found: {qa_run_pk}")
+            if status["status"] != "PREPARED":
+                raise RuntimeError(f"Grounded Q&A comparison is immutable after PREPARED: {qa_run_pk}")
+            evidence_rows = conn.execute(
+                "SELECT qa_evidence_pk, citation_id FROM grounded_qa_evidence WHERE qa_run_pk=?",
+                (qa_run_pk,),
+            ).fetchall()
+            evidence_pk_by_citation = {row["citation_id"]: row["qa_evidence_pk"] for row in evidence_rows}
+            for assessment in assessments:
+                comparison_pk = new_pk("qacomparison")
+                scope_payload = {
+                    "subquestion_id": assessment.subquestion_id,
+                    "sides": [
+                        {"side_label": label, "citation_ids": list(citations)}
+                        for label, citations in assessment.sides
+                    ],
+                    "analyzer_prompt_version": assessment.analyzer_prompt_version,
+                    "provider_call_count": assessment.provider_call_count,
+                    "input_tokens": assessment.input_tokens,
+                    "output_tokens": assessment.output_tokens,
+                    "estimated_cost_usd": assessment.estimated_cost_usd,
+                    "request_ids": list(assessment.request_ids),
+                }
+                conn.execute(
+                    """INSERT INTO grounded_qa_comparisons(
+                           qa_comparison_pk, qa_run_pk, scope_type, variation_class,
+                           scope_json, rationale, created_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        comparison_pk, qa_run_pk, assessment.scope_type,
+                        assessment.variation_class,
+                        json.dumps(scope_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                        assessment.rationale, now,
+                    ),
+                )
+                for side_label, citation_ids in assessment.sides:
+                    for citation_id in citation_ids:
+                        evidence_pk = evidence_pk_by_citation.get(citation_id)
+                        if evidence_pk is None:
+                            raise RuntimeError(
+                                f"Comparison referenced unstored evidence: {qa_run_pk}/{citation_id}"
+                            )
+                        conn.execute(
+                            """INSERT INTO grounded_qa_comparison_evidence(
+                                   qa_comparison_evidence_pk, qa_comparison_pk,
+                                   qa_evidence_pk, side_label, created_at
+                               ) VALUES (?, ?, ?, ?, ?)""",
+                            (new_pk("qacompev"), comparison_pk, evidence_pk, side_label, now),
+                        )
+
+    def load_comparisons(self, qa_run_pk: str) -> tuple[StoredQAComparison, ...]:
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM grounded_qa_comparisons WHERE qa_run_pk=? ORDER BY created_at, qa_comparison_pk",
+                (qa_run_pk,),
+            ).fetchall()
+        return tuple(self._comparison(row) for row in rows)
+
+    def load_comparison_evidence(
+        self, qa_comparison_pk: str,
+    ) -> tuple[StoredQAComparisonEvidence, ...]:
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(
+                """SELECT ce.*, e.citation_id
+                   FROM grounded_qa_comparison_evidence ce
+                   JOIN grounded_qa_evidence e ON e.qa_evidence_pk=ce.qa_evidence_pk
+                   WHERE ce.qa_comparison_pk=?
+                   ORDER BY ce.side_label, e.position, ce.qa_comparison_evidence_pk""",
+                (qa_comparison_pk,),
+            ).fetchall()
+        return tuple(StoredQAComparisonEvidence(**dict(row)) for row in rows)
+
     def complete_run(
         self, qa_run_pk: str, *, outcome: str, answer_text: str, reason: str | None,
         answer_units: tuple[AnswerUnit, ...], provider_call_count: int,
         input_tokens: int | None, output_tokens: int | None, estimated_cost_usd: float | None,
-        request_ids: tuple[str, ...],
+        request_ids: tuple[str, ...], coverage_states: dict[str, str] | None = None,
     ) -> StoredQARun:
         now = utc_now_iso()
         with transaction(self.db_path) as conn:
@@ -402,16 +527,43 @@ class GroundedQAStore:
             if status["status"] != "PREPARED":
                 raise RuntimeError(f"Grounded Q&A run is already terminal: {qa_run_pk}")
             conn.execute("DELETE FROM grounded_qa_answer_units WHERE qa_run_pk=?", (qa_run_pk,))
+            sub_rows = conn.execute(
+                "SELECT qa_subquestion_pk, subquestion_id FROM grounded_qa_subquestions WHERE qa_run_pk=?",
+                (qa_run_pk,),
+            ).fetchall()
+            sub_pk_by_id = {row["subquestion_id"]: row["qa_subquestion_pk"] for row in sub_rows}
+            if coverage_states is not None:
+                for subquestion_id, coverage_state in coverage_states.items():
+                    if subquestion_id not in sub_pk_by_id:
+                        raise RuntimeError(f"Coverage referenced unknown subquestion: {subquestion_id}")
+                    if coverage_state not in {"COMPLETE", "PARTIAL", "NONE"}:
+                        raise RuntimeError(f"Invalid subquestion coverage state: {coverage_state}")
+                    conn.execute(
+                        "UPDATE grounded_qa_subquestions SET coverage_state=? WHERE qa_run_pk=? AND subquestion_id=?",
+                        (coverage_state, qa_run_pk, subquestion_id),
+                    )
             for position, unit in enumerate(answer_units, start=1):
+                unit_pk = new_pk("qaunit")
                 conn.execute(
                     """INSERT INTO grounded_qa_answer_units(
                            qa_answer_unit_pk, qa_run_pk, position, text, citations_json,
                            grounding_verdict, grounding_rationale, created_at
                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (new_pk("qaunit"), qa_run_pk, position, unit.text,
+                    (unit_pk, qa_run_pk, position, unit.text,
                      json.dumps(list(unit.citations), ensure_ascii=False, separators=(",", ":")),
                      unit.grounding_verdict, unit.grounding_rationale, now),
                 )
+                for subquestion_id in unit.subquestion_ids:
+                    sub_pk = sub_pk_by_id.get(subquestion_id)
+                    if sub_pk is None:
+                        raise RuntimeError(f"Answer unit referenced unknown subquestion: {subquestion_id}")
+                    conn.execute(
+                        """INSERT INTO grounded_qa_answer_unit_subquestions(
+                               qa_answer_unit_subquestion_pk, qa_answer_unit_pk,
+                               qa_subquestion_pk, created_at
+                           ) VALUES (?, ?, ?, ?)""",
+                        (new_pk("qaunitbind"), unit_pk, sub_pk, now),
+                    )
             conn.execute(
                 """UPDATE grounded_qa_runs
                    SET status='COMPLETED', outcome=?, answer_text=?, reason=?, provider_call_count=?,
@@ -469,9 +621,13 @@ class GroundedQAStore:
                 "SELECT * FROM grounded_qa_evidence WHERE qa_run_pk=? ORDER BY position",
                 (source.qa_run_pk,),
             ).fetchall()
+            evidence_pk_map: dict[str, str] = {}
             for row in ev:
                 data = dict(row)
-                data["qa_evidence_pk"] = new_pk("qaevidence")
+                source_evidence_pk = data["qa_evidence_pk"]
+                target_evidence_pk = new_pk("qaevidence")
+                evidence_pk_map[source_evidence_pk] = target_evidence_pk
+                data["qa_evidence_pk"] = target_evidence_pk
                 data["qa_run_pk"] = target_qa_run_pk
                 data["created_at"] = now
                 cols = list(data)
@@ -483,9 +639,13 @@ class GroundedQAStore:
                 "SELECT * FROM grounded_qa_answer_units WHERE qa_run_pk=? ORDER BY position",
                 (source.qa_run_pk,),
             ).fetchall()
+            unit_pk_map: dict[str, str] = {}
             for row in units:
                 data = dict(row)
-                data["qa_answer_unit_pk"] = new_pk("qaunit")
+                source_unit_pk = data["qa_answer_unit_pk"]
+                target_unit_pk = new_pk("qaunit")
+                unit_pk_map[source_unit_pk] = target_unit_pk
+                data["qa_answer_unit_pk"] = target_unit_pk
                 data["qa_run_pk"] = target_qa_run_pk
                 data["created_at"] = now
                 cols = list(data)
@@ -550,6 +710,69 @@ class GroundedQAStore:
                         tuple(data[c] for c in cols),
                     )
 
+                comparison_rows = conn.execute(
+                    "SELECT * FROM grounded_qa_comparisons WHERE qa_run_pk=? ORDER BY created_at, qa_comparison_pk",
+                    (source.qa_run_pk,),
+                ).fetchall()
+                comparison_pk_map: dict[str, str] = {}
+                for comparison_row in comparison_rows:
+                    data = dict(comparison_row)
+                    source_comparison_pk = data["qa_comparison_pk"]
+                    target_comparison_pk = new_pk("qacomparison")
+                    comparison_pk_map[source_comparison_pk] = target_comparison_pk
+                    data["qa_comparison_pk"] = target_comparison_pk
+                    data["qa_run_pk"] = target_qa_run_pk
+                    scope_payload = json.loads(data["scope_json"])
+                    scope_payload["provider_call_count"] = 0
+                    scope_payload["input_tokens"] = 0
+                    scope_payload["output_tokens"] = 0
+                    scope_payload["estimated_cost_usd"] = 0.0
+                    scope_payload["request_ids"] = []
+                    data["scope_json"] = json.dumps(
+                        scope_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                    )
+                    data["created_at"] = now
+                    cols = list(data)
+                    conn.execute(
+                        f"INSERT INTO grounded_qa_comparisons({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                        tuple(data[c] for c in cols),
+                    )
+                comparison_evidence_rows = conn.execute(
+                    """SELECT ce.* FROM grounded_qa_comparison_evidence ce
+                       JOIN grounded_qa_comparisons c ON c.qa_comparison_pk=ce.qa_comparison_pk
+                       WHERE c.qa_run_pk=?""",
+                    (source.qa_run_pk,),
+                ).fetchall()
+                for comparison_evidence_row in comparison_evidence_rows:
+                    data = dict(comparison_evidence_row)
+                    data["qa_comparison_evidence_pk"] = new_pk("qacompev")
+                    data["qa_comparison_pk"] = comparison_pk_map[data["qa_comparison_pk"]]
+                    data["qa_evidence_pk"] = evidence_pk_map[data["qa_evidence_pk"]]
+                    data["created_at"] = now
+                    cols = list(data)
+                    conn.execute(
+                        f"INSERT INTO grounded_qa_comparison_evidence({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                        tuple(data[c] for c in cols),
+                    )
+
+                answer_bind_rows = conn.execute(
+                    """SELECT b.* FROM grounded_qa_answer_unit_subquestions b
+                       JOIN grounded_qa_answer_units u ON u.qa_answer_unit_pk=b.qa_answer_unit_pk
+                       WHERE u.qa_run_pk=?""",
+                    (source.qa_run_pk,),
+                ).fetchall()
+                for bind_row in answer_bind_rows:
+                    data = dict(bind_row)
+                    data["qa_answer_unit_subquestion_pk"] = new_pk("qaunitbind")
+                    data["qa_answer_unit_pk"] = unit_pk_map[data["qa_answer_unit_pk"]]
+                    data["qa_subquestion_pk"] = sub_pk_map[data["qa_subquestion_pk"]]
+                    data["created_at"] = now
+                    cols = list(data)
+                    conn.execute(
+                        f"INSERT INTO grounded_qa_answer_unit_subquestions({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                        tuple(data[c] for c in cols),
+                    )
+
             conn.execute(
                 """UPDATE grounded_qa_runs
                    SET status='COMPLETED', outcome=?, answer_text=?, reason=?, provider_call_count=0,
@@ -607,14 +830,32 @@ class GroundedQAStore:
             raise KeyError(f"Grounded Q&A run not found: {qa_run_pk}")
         with open_connection(self.db_path) as conn:
             rows = conn.execute(
-                """SELECT text, citations_json, grounding_verdict, grounding_rationale
+                """SELECT qa_answer_unit_pk, text, citations_json, grounding_verdict, grounding_rationale
                    FROM grounded_qa_answer_units WHERE qa_run_pk=? ORDER BY position""",
                 (qa_run_pk,),
             ).fetchall()
+            binding_rows = conn.execute(
+                """SELECT b.qa_answer_unit_pk, s.subquestion_id, s.kind
+                   FROM grounded_qa_answer_unit_subquestions b
+                   JOIN grounded_qa_subquestions s ON s.qa_subquestion_pk=b.qa_subquestion_pk
+                   JOIN grounded_qa_answer_units u ON u.qa_answer_unit_pk=b.qa_answer_unit_pk
+                   WHERE u.qa_run_pk=?
+                   ORDER BY u.position, s.position""",
+                (qa_run_pk,),
+            ).fetchall()
+        subquestions_by_unit: dict[str, list[str]] = {}
+        comparative_by_unit: dict[str, bool] = {}
+        for row in binding_rows:
+            unit_pk = row["qa_answer_unit_pk"]
+            subquestions_by_unit.setdefault(unit_pk, []).append(row["subquestion_id"])
+            if row["kind"] in {"COMPARE_LECTURES", "COMPARE_CONCEPTS"}:
+                comparative_by_unit[unit_pk] = True
         units = tuple(
             AnswerUnit(
                 text=r["text"],
                 citations=tuple(json.loads(r["citations_json"])),
+                subquestion_ids=tuple(subquestions_by_unit.get(r["qa_answer_unit_pk"], ())),
+                is_comparative=comparative_by_unit.get(r["qa_answer_unit_pk"], False),
                 grounding_verdict=r["grounding_verdict"],
                 grounding_rationale=r["grounding_rationale"],
             )
@@ -637,4 +878,45 @@ class GroundedQAStore:
             input_tokens=run.input_tokens,
             output_tokens=run.output_tokens,
             estimated_cost_usd=run.estimated_cost_usd,
+        )
+
+    def coverage_metrics(self, qa_run_pk: str) -> QACoverageMetrics:
+        with open_connection(self.db_path) as conn:
+            sub_rows = conn.execute(
+                "SELECT coverage_state FROM grounded_qa_subquestions WHERE qa_run_pk=? ORDER BY position",
+                (qa_run_pk,),
+            ).fetchall()
+            unit_rows = conn.execute(
+                """SELECT grounding_verdict, citations_json
+                   FROM grounded_qa_answer_units WHERE qa_run_pk=? ORDER BY position""",
+                (qa_run_pk,),
+            ).fetchall()
+        subquestion_count = len(sub_rows)
+        covered = sum(1 for row in sub_rows if row["coverage_state"] in {"COMPLETE", "PARTIAL"})
+        if subquestion_count == 0:
+            coverage = "NONE"
+            subquestion_coverage = 0.0
+        else:
+            subquestion_coverage = covered / subquestion_count
+            if covered == subquestion_count:
+                coverage = "COMPLETE"
+            elif covered:
+                coverage = "PARTIAL"
+            else:
+                coverage = "NONE"
+        factual_count = len(unit_rows)
+        supported_count = sum(1 for row in unit_rows if row["grounding_verdict"] == "SUPPORTED")
+        citation_supported = sum(
+            1 for row in unit_rows
+            if row["grounding_verdict"] == "SUPPORTED" and bool(json.loads(row["citations_json"]))
+        )
+        citation_coverage = citation_supported / factual_count if factual_count else 0.0
+        return QACoverageMetrics(
+            coverage=coverage,
+            subquestion_count=subquestion_count,
+            covered_subquestion_count=covered,
+            subquestion_coverage=subquestion_coverage,
+            factual_answer_unit_count=factual_count,
+            supported_answer_unit_count=supported_count,
+            citation_coverage=citation_coverage,
         )

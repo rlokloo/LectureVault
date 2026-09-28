@@ -9,14 +9,15 @@ from typing import Any, Protocol
 from lecturevault.config import GroundedQAConfig
 
 from .models import AnswerUnit, GroundedContext
+from .comparison import COMPARISON_PROMPT_VERSION, VARIATION_CLASSES, ComparisonRequest
 from .planning import (
     MAX_GRAPH_HOPS, MAX_SUBQUESTIONS, PLANNER_PROMPT_VERSION, RELATION_TYPES,
     RETRIEVAL_OPERATIONS, SUBQUESTION_KINDS, SeedAnchor, planner_input_payload,
 )
 
 
-ANSWER_PROMPT_VERSION = "stage132-grounded-answer-v1"
-VERIFY_PROMPT_VERSION = "stage132-grounding-verifier-v1"
+ANSWER_PROMPT_VERSION = "stage1333-grounded-answer-v2"
+VERIFY_PROMPT_VERSION = "stage1333-grounding-verifier-v2"
 
 _ANSWER_SYSTEM = """You are LectureVault's grounded lecture Q&A engine.
 Use ONLY EVIDENCE_ITEMS supplied in INPUT_JSON. Never add outside knowledge, even if you know the answer.
@@ -27,13 +28,48 @@ An accepted_warning is not a HOLD. If it materially affects the requested answer
 Return ANSWERED only when every answer unit is directly supported by its cited evidence.
 Return HELD only when a relevant HELD_SECTION prevents the requested claim from being safely answered.
 Return ABSTAINED when the allowed evidence is insufficient and no relevant HOLD is the reason.
-Keep answer units atomic enough that their citations clearly support them. Match the language of the user's question when practical."""
+Keep answer units atomic enough that their citations clearly support them. Every answer unit must bind to one or more exact subquestion_ids from INPUT_JSON. Mark is_comparative=true only for a unit that directly compares multiple sides; such a unit must cite evidence from every compared side. Match the language of the user's question when practical."""
 
 _VERIFY_SYSTEM = """You are LectureVault's grounding verifier.
 Judge each answer unit ONLY against the exact cited evidence supplied in INPUT_JSON. Do not use outside knowledge.
 SUPPORTED means the cited evidence directly supports the entire answer unit, including qualifications and lecture attribution.
 UNSUPPORTED means any material part is absent, stronger than the evidence, contradicts the evidence, or improperly merges different lectures.
-Return one verdict for every unit position and no others."""
+For comparative units, verify that the cited evidence covers every compared side identified in INPUT_JSON. Return one verdict for every unit position and no others."""
+
+_COMPARISON_SYSTEM = """You are LectureVault's grounded comparison analyzer.
+Classify ONLY the relationship between the supplied evidence sides. Do not use outside knowledge and do not decide which lecture or concept is globally correct.
+Use exactly one allowed variation class. Every side in INPUT_JSON must appear once in the output and must cite one or more citation_id values that belong to that same side.
+NO_MATERIAL_DIFFERENCE means the supplied evidence makes materially the same point.
+COMPATIBLE_VARIATION means wording/detail differs but the supplied claims can jointly hold without material tension.
+DIFFERENT_EMPHASIS means the sides emphasize different aspects and should remain separately attributed, without evidence of direct contradiction.
+UNRESOLVED_CONFLICT means the supplied evidence materially conflicts and the corpus does not resolve the tension.
+The classification is analytical metadata, not answer evidence."""
+
+_COMPARISON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["variation_class", "rationale", "sides"],
+    "properties": {
+        "variation_class": {"type": "string", "enum": list(VARIATION_CLASSES)},
+        "rationale": {"type": "string", "minLength": 1},
+        "sides": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["side_label", "citation_ids"],
+                "properties": {
+                    "side_label": {"type": "string", "minLength": 1},
+                    "citation_ids": {
+                        "type": "array", "minItems": 1,
+                        "items": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+        },
+    },
+}
 
 
 _PLANNER_SYSTEM = """You are LectureVault's retrieval query planner.
@@ -87,10 +123,12 @@ _ANSWER_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["text", "citations"],
+                "required": ["text", "citations", "subquestion_ids", "is_comparative"],
                 "properties": {
                     "text": {"type": "string"},
                     "citations": {"type": "array", "items": {"type": "string"}},
+                    "subquestion_ids": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                    "is_comparative": {"type": "boolean"},
                 },
             },
         },
@@ -138,6 +176,8 @@ class GroundedQABackend(Protocol):
     def plan(
         self, *, question: str, lecture_id: str | None, seed_catalog: tuple[SeedAnchor, ...],
     ) -> BackendCall: ...
+
+    def compare(self, *, request: ComparisonRequest) -> BackendCall: ...
 
     def generate(
         self, *, question: str, context: GroundedContext,
@@ -236,6 +276,14 @@ class OpenAIGroundedQABackend:
             schema=_PLANNER_SCHEMA,
         )
 
+    def compare(self, *, request: ComparisonRequest) -> BackendCall:
+        return self._call(
+            system=_COMPARISON_SYSTEM,
+            payload=request.prompt_payload(),
+            schema_name="lecturevault_stage1333_comparison",
+            schema=_COMPARISON_SCHEMA,
+        )
+
     def generate(
         self, *, question: str, context: GroundedContext,
         repair_feedback: tuple[dict[str, Any], ...] | None = None,
@@ -244,6 +292,8 @@ class OpenAIGroundedQABackend:
         payload["answer_contract"] = {
             "answer_prompt_version": ANSWER_PROMPT_VERSION,
             "citation_rule": "Every ANSWERED answer unit must cite one or more exact EVIDENCE_ITEMS citation_id values.",
+            "subquestion_rule": "Every factual answer unit must bind to exact subquestion_ids supplied in INPUT_JSON.",
+            "comparison_rule": "A comparative unit must set is_comparative=true and cite evidence from every compared side.",
         }
         if repair_feedback:
             payload["repair_feedback"] = list(repair_feedback)
@@ -261,11 +311,18 @@ class OpenAIGroundedQABackend:
             unit_payload.append({
                 "position": pos,
                 "text": unit.text,
+                "subquestion_ids": list(unit.subquestion_ids),
+                "is_comparative": unit.is_comparative,
                 "citations": [by_id[c].prompt_payload() for c in unit.citations],
             })
         return self._call(
             system=_VERIFY_SYSTEM,
-            payload={"question": context.question, "units": unit_payload, "verifier_version": VERIFY_PROMPT_VERSION},
+            payload={
+                "question": context.question,
+                "units": unit_payload,
+                "comparison_assessments": [x.prompt_payload() for x in context.comparisons],
+                "verifier_version": VERIFY_PROMPT_VERSION,
+            },
             schema_name="lecturevault_stage132_grounding_verification",
             schema=_VERIFY_SCHEMA,
         )

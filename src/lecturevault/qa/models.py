@@ -117,6 +117,34 @@ class HeldSection:
 
 
 @dataclass(frozen=True)
+class ComparisonAssessment:
+    subquestion_id: str
+    scope_type: str
+    variation_class: str
+    rationale: str
+    sides: tuple[tuple[str, tuple[str, ...]], ...]
+    analyzer_prompt_version: str
+    provider_call_count: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    estimated_cost_usd: float | None = None
+    request_ids: tuple[str, ...] = ()
+
+    def prompt_payload(self) -> dict[str, Any]:
+        return {
+            "subquestion_id": self.subquestion_id,
+            "scope_type": self.scope_type,
+            "variation_class": self.variation_class,
+            "rationale": self.rationale,
+            "sides": [
+                {"side_label": label, "citation_ids": list(citations)}
+                for label, citations in self.sides
+            ],
+            "analyzer_prompt_version": self.analyzer_prompt_version,
+        }
+
+
+@dataclass(frozen=True)
 class GroundedContext:
     search_corpus_run_pk: str
     question: str
@@ -124,21 +152,33 @@ class GroundedContext:
     evidence_items: tuple[GroundedEvidenceItem, ...]
     held_sections: tuple[HeldSection, ...]
     context_hash: str
+    query_plan: dict[str, Any] | None = None
+    subquestions: tuple[dict[str, Any], ...] = ()
+    comparisons: tuple[ComparisonAssessment, ...] = ()
 
     def prompt_payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "search_corpus_run_pk": self.search_corpus_run_pk,
             "question": self.question,
             "lecture_filter": self.lecture_id,
             "evidence_items": [x.prompt_payload() for x in self.evidence_items],
             "held_sections": [x.prompt_payload() for x in self.held_sections],
         }
+        if self.query_plan is not None:
+            payload["query_plan"] = self.query_plan
+        if self.subquestions:
+            payload["subquestions"] = list(self.subquestions)
+        if self.comparisons:
+            payload["comparison_assessments"] = [x.prompt_payload() for x in self.comparisons]
+        return payload
 
 
 @dataclass(frozen=True)
 class AnswerUnit:
     text: str
     citations: tuple[str, ...]
+    subquestion_ids: tuple[str, ...] = ()
+    is_comparative: bool = False
     grounding_verdict: str | None = None
     grounding_rationale: str | None = None
 
