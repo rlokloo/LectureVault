@@ -97,9 +97,9 @@ def test_stage1331_schema_v21_is_additive_and_preserves_stage132_history(tmp_pat
         conn.commit()
 
     initialize_database(repo.db_path)
-    assert SCHEMA_VERSION == 21
+    assert SCHEMA_VERSION == 22
     with sqlite3.connect(repo.db_path) as conn:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "21"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "22"
         after = {
             table: _snapshot(conn, table)
             for table in ("grounded_qa_runs", "grounded_qa_evidence", "grounded_qa_answer_units")

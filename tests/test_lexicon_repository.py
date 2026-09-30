@@ -6,7 +6,7 @@ from lecturevault.db.schema import SCHEMA_VERSION, initialize_database
 
 
 def test_schema_v5_and_lexicon_repository(tmp_path: Path):
-    assert SCHEMA_VERSION == 21
+    assert SCHEMA_VERSION == 22
     db = tmp_path / "lv.sqlite3"
     initialize_database(db)
     repo = LectureVaultRepository(db)

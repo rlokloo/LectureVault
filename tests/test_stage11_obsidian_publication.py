@@ -57,10 +57,10 @@ def _completed_resolution_fixture(tmp_path: Path):
 
 def test_stage11_schema_v15_and_publication_tables(tmp_path: Path):
     repo, *_ = _completed_note_fixture(tmp_path)
-    assert SCHEMA_VERSION == 21
+    assert SCHEMA_VERSION == 22
     conn = sqlite3.connect(repo.db_path)
     try:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "21"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "22"
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"note_publication_runs", "published_notes"} <= tables
     finally:
@@ -207,7 +207,7 @@ def test_stage111_v14_publication_migration_preserves_rows_and_removes_global_un
     try:
         assert conn.execute(
             "SELECT value FROM schema_meta WHERE key='schema_version'"
-        ).fetchone()[0] == "21"
+        ).fetchone()[0] == "22"
         sql = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='published_notes'"
         ).fetchone()[0]

@@ -51,9 +51,9 @@ class FakeExecutor:
 
 def test_stage121_schema_v18_adds_pipeline_history_tables(tmp_path: Path):
     repo, _ = _repo(tmp_path)
-    assert SCHEMA_VERSION == 21
+    assert SCHEMA_VERSION == 22
     with sqlite3.connect(repo.db_path) as conn:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "21"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "22"
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"pipeline_runs", "pipeline_step_runs"} <= tables
 
@@ -209,7 +209,7 @@ def test_stage121_v17_to_v18_additive_migration_preserves_existing_rows(tmp_path
         conn.commit()
     initialize_database(repo.db_path)
     with sqlite3.connect(repo.db_path) as conn:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "21"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0] == "22"
         assert conn.execute("SELECT lecture_id FROM lectures WHERE lecture_pk=?", (lecture.lecture_pk,)).fetchone()[0] == before
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"pipeline_runs", "pipeline_step_runs"} <= tables

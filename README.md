@@ -495,3 +495,9 @@ See `STAGE133_CONTRACT.md`, `APPLY_STAGE1332.md`, and `STAGE1332_AUDIT.md`.
 ## Stage 13.3.3 — Cross-Lecture Comparison & Coverage
 
 Stage 13.3.3 bumps LectureVault to 0.27.0 while retaining SQLite schema v21. It adds grounded comparison analysis with `NO_MATERIAL_DIFFERENCE`, `COMPATIBLE_VARIATION`, `DIFFERENT_EMPHASIS`, and `UNRESOLVED_CONFLICT`; exact comparison-evidence bindings; subquestion-aware answer-unit bindings; and `COMPLETE` / `PARTIAL` / `NONE` coverage reporting. Comparison classifications remain analytical metadata and do not replace Stage 10.3 HOLD or lecture evidence. Comparative answer units must cite evidence from every validated comparison side.
+
+## Stage 13.4.1 — Conversational Q&A Session Foundation
+
+LectureVault now supports persistent grounded-Q&A sessions. A session is pinned to a completed search corpus and stores immutable user turns, direct query resolution, and links to the existing grounded Q&A run history. Stage 13.4.1 intentionally does **not** resolve conversational follow-ups yet: every `ask-session` turn uses the current message verbatim and does not treat prior conversation text as evidence.
+
+Commands: `start-qa-session`, `ask-session`, `list-qa-sessions`, `show-qa-session`, `close-qa-session`.

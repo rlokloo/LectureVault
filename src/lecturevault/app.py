@@ -54,6 +54,7 @@ from lecturevault.search.retrieval import SearchRetriever
 from lecturevault.qa.backend import OpenAIGroundedQABackend
 from lecturevault.qa.service import GroundedQAService
 from lecturevault.qa.store import GroundedQAStore
+from lecturevault.qa.conversation import ConversationalQAService, QASessionStore
 from lecturevault.pipeline.factory import create_default_pipeline_executor
 from lecturevault.recorder.audio_engine import RecordingConfig
 from lecturevault.recorder.device_manager import DeviceManager
@@ -1991,6 +1992,170 @@ def cmd_ask(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _resolve_completed_search_corpus_for_qa(repo, args, *, command: str):
+    if getattr(args, "search_corpus_run_pk", None):
+        corpus = repo.get_search_corpus_run(args.search_corpus_run_pk)
+        if corpus is None or corpus.status != "COMPLETED":
+            raise KeyError(f"Completed search corpus not found: {args.search_corpus_run_pk}")
+        return corpus
+    if not getattr(args, "course", None) or not getattr(args, "term", None):
+        raise ValueError(
+            f"{command} requires --course and --term unless --search-corpus-run-pk is provided"
+        )
+    course = repo.get_course(args.course, args.term)
+    if course is None:
+        raise KeyError(f"Course not found: {args.course}/{args.term}")
+    corpus = repo.get_latest_completed_search_corpus(course.course_pk)
+    if corpus is None:
+        raise RuntimeError("No completed search corpus found; run build-search-corpus first")
+    return corpus
+
+
+def _print_session_qa_result(repo, result) -> None:
+    qa = result.qa_result
+    print(f"qa_session_pk={result.session.qa_session_pk}")
+    print(f"qa_turn_pk={result.turn.qa_turn_pk}")
+    print(f"turn_number={result.turn.turn_number}")
+    print(f"resolution_mode={result.resolution.resolution_mode}")
+    print(f"resolved_question={result.resolution.resolved_question or ''}")
+    print(f"qa_run_pk={qa.qa_run_pk}")
+    print(f"search_corpus_run_pk={qa.search_corpus_run_pk}")
+    print(f"outcome={qa.outcome}")
+    print(f"reused={str(qa.reused).lower()}")
+    print(f"reused_from_qa_run_pk={qa.reused_from_qa_run_pk or ''}")
+    print(f"provider_call_count={qa.provider_call_count}")
+    print(f"input_tokens={'' if qa.input_tokens is None else qa.input_tokens}")
+    print(f"output_tokens={'' if qa.output_tokens is None else qa.output_tokens}")
+    print(f"estimated_cost_usd={'' if qa.estimated_cost_usd is None else f'{qa.estimated_cost_usd:.6f}'}")
+    metrics = GroundedQAStore(repo.db_path).coverage_metrics(qa.qa_run_pk)
+    if metrics.subquestion_count:
+        print(
+            f"coverage={metrics.coverage}|subquestions={metrics.subquestion_count}|"
+            f"covered={metrics.covered_subquestion_count}|"
+            f"subquestion_coverage={metrics.subquestion_coverage:.6f}|"
+            f"factual_answer_units={metrics.factual_answer_unit_count}|"
+            f"supported_answer_units={metrics.supported_answer_unit_count}|"
+            f"citation_coverage={metrics.citation_coverage:.6f}"
+        )
+    print("answer:")
+    print(qa.answer_text)
+    if qa.reason:
+        print(f"reason={qa.reason}")
+    used = {c for unit in qa.answer_units for c in unit.citations}
+    for item in qa.evidence_items:
+        if item.citation_id not in used:
+            continue
+        relation = (
+            f"|relation_pk={item.relation_pk}|relation_evidence_pk={item.relation_evidence_pk}"
+            if item.item_type == "RELATION" else ""
+        )
+        print(
+            f"citation={item.citation_id}|type={item.item_type}|lecture_id={item.lecture_id}|"
+            f"graph_run_pk={item.graph_run_pk}|section_pk={item.section_pk}|claim_pk={item.claim_pk}|"
+            f"evidence_pk={item.evidence_pk}{relation}|source={item.source_type}|excerpt={item.excerpt}"
+        )
+
+
+def cmd_start_qa_session(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    corpus = _resolve_completed_search_corpus_for_qa(repo, args, command="start-qa-session")
+    session = QASessionStore(repo.db_path).create_session(
+        search_corpus_run_pk=corpus.search_corpus_run_pk,
+        default_lecture_id=args.lecture_id,
+    )
+    print(f"qa_session_pk={session.qa_session_pk}")
+    print(f"search_corpus_run_pk={session.search_corpus_run_pk}")
+    print(f"default_lecture_id={session.default_lecture_id or ''}")
+    print(f"status={session.status}")
+    print(f"contract_version={session.contract_version}")
+    print(f"created_at={session.created_at}")
+    return 0
+
+
+def cmd_ask_session(args: argparse.Namespace) -> int:
+    app_config, _, repo = bootstrap(args.config, args.courses)
+    backend = OpenAIGroundedQABackend(config=app_config.grounded_qa)
+    result = ConversationalQAService(
+        repository=repo, config=app_config.grounded_qa, backend=backend,
+    ).ask_direct(
+        qa_session_pk=args.qa_session_pk,
+        message=args.message,
+        lecture_id=args.lecture_id,
+        reuse=not args.no_reuse,
+    )
+    _print_session_qa_result(repo, result)
+    return 0
+
+
+def cmd_list_qa_sessions(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap_read_only(args.config, args.courses)
+    if bool(args.course) != bool(args.term):
+        raise ValueError("list-qa-sessions requires --course and --term together")
+    course_pk = None
+    if args.course:
+        course = repo.get_course(args.course, args.term)
+        if course is None:
+            raise KeyError(f"Course not found: {args.course}/{args.term}")
+        course_pk = course.course_pk
+    store = QASessionStore(repo.db_path)
+    for session in store.list_sessions(course_pk=course_pk, limit=args.limit):
+        turns = store.list_turns(session.qa_session_pk)
+        print(
+            f"qa_session_pk={session.qa_session_pk}|search_corpus_run_pk={session.search_corpus_run_pk}|"
+            f"status={session.status}|default_lecture_id={session.default_lecture_id or ''}|"
+            f"turn_count={len(turns)}|created_at={session.created_at}|updated_at={session.updated_at}"
+        )
+    return 0
+
+
+def cmd_show_qa_session(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap_read_only(args.config, args.courses)
+    store = QASessionStore(repo.db_path)
+    qa_store = GroundedQAStore(repo.db_path)
+    session = store.get_session(args.qa_session_pk)
+    if session is None:
+        raise KeyError(f"Q&A session not found: {args.qa_session_pk}")
+    print(f"qa_session_pk={session.qa_session_pk}")
+    print(f"search_corpus_run_pk={session.search_corpus_run_pk}")
+    print(f"default_lecture_id={session.default_lecture_id or ''}")
+    print(f"status={session.status}")
+    print(f"contract_version={session.contract_version}")
+    print(f"created_at={session.created_at}")
+    print(f"updated_at={session.updated_at}")
+    print(f"closed_at={session.closed_at or ''}")
+    turns = store.list_turns(session.qa_session_pk)
+    print(f"turn_count={len(turns)}")
+    for turn in turns:
+        resolution = store.load_resolution(turn.qa_turn_pk)
+        qa_run = qa_store.get_run(turn.qa_run_pk) if turn.qa_run_pk else None
+        print(
+            f"turn={turn.turn_number}|qa_turn_pk={turn.qa_turn_pk}|status={turn.status}|"
+            f"lecture_id={turn.lecture_id or ''}|qa_run_pk={turn.qa_run_pk or ''}|"
+            f"resolution_mode={'' if resolution is None else resolution.resolution_mode}|"
+            f"resolver_provider_calls={0 if resolution is None else resolution.provider_call_count}|"
+            f"outcome={'' if qa_run is None else (qa_run.outcome or '')}|"
+            f"reused_from_qa_run_pk={'' if qa_run is None else (qa_run.reused_from_qa_run_pk or '')}"
+        )
+        print(f"user_message={turn.turn_number}|{turn.user_message}")
+        if resolution is not None:
+            print(f"resolved_question={turn.turn_number}|{resolution.resolved_question or ''}")
+        if qa_run is not None and qa_run.answer_text is not None:
+            print(f"answer={turn.turn_number}|{qa_run.answer_text}")
+        if turn.status == "FAILED":
+            print(f"turn_error={turn.turn_number}|{turn.error_code or ''}|{turn.error_message or ''}")
+    return 0
+
+
+def cmd_close_qa_session(args: argparse.Namespace) -> int:
+    _, _, repo = bootstrap(args.config, args.courses)
+    session = QASessionStore(repo.db_path).close_session(args.qa_session_pk)
+    print(f"qa_session_pk={session.qa_session_pk}")
+    print(f"status={session.status}")
+    print(f"closed_at={session.closed_at or ''}")
+    return 0
+
+
 def cmd_list_qa_runs(args: argparse.Namespace) -> int:
     _, _, repo = bootstrap_read_only(args.config, args.courses)
     if bool(args.course) != bool(args.term):
@@ -3010,6 +3175,50 @@ def build_parser() -> argparse.ArgumentParser:
     )
     show_qa_cmd.add_argument("--qa-run-pk", required=True)
     show_qa_cmd.set_defaults(func=cmd_show_qa_run)
+
+
+    start_session_cmd = sub.add_parser(
+        "start-qa-session",
+        help="Start a Stage 13.4 conversational grounded-Q&A session",
+    )
+    start_session_cmd.add_argument("--course")
+    start_session_cmd.add_argument("--term")
+    start_session_cmd.add_argument("--search-corpus-run-pk")
+    start_session_cmd.add_argument("--lecture-id")
+    start_session_cmd.set_defaults(func=cmd_start_qa_session)
+
+    ask_session_cmd = sub.add_parser(
+        "ask-session",
+        help="Ask one Stage 13.4.1 DIRECT session turn; prior turns are not used as evidence",
+    )
+    ask_session_cmd.add_argument("--qa-session-pk", required=True)
+    ask_session_cmd.add_argument("--message", required=True)
+    ask_session_cmd.add_argument("--lecture-id")
+    ask_session_cmd.add_argument("--no-reuse", action="store_true")
+    ask_session_cmd.set_defaults(func=cmd_ask_session)
+
+    list_sessions_cmd = sub.add_parser(
+        "list-qa-sessions",
+        help="List persisted conversational Q&A sessions without mutating the database",
+    )
+    list_sessions_cmd.add_argument("--course")
+    list_sessions_cmd.add_argument("--term")
+    list_sessions_cmd.add_argument("--limit", type=int, default=50)
+    list_sessions_cmd.set_defaults(func=cmd_list_qa_sessions)
+
+    show_session_cmd = sub.add_parser(
+        "show-qa-session",
+        help="Show a conversational Q&A session and its persisted turns",
+    )
+    show_session_cmd.add_argument("--qa-session-pk", required=True)
+    show_session_cmd.set_defaults(func=cmd_show_qa_session)
+
+    close_session_cmd = sub.add_parser(
+        "close-qa-session",
+        help="Close a conversational Q&A session",
+    )
+    close_session_cmd.add_argument("--qa-session-pk", required=True)
+    close_session_cmd.set_defaults(func=cmd_close_qa_session)
 
     list_canonical = sub.add_parser(
         "list-canonical-transcripts",

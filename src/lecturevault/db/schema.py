@@ -5,7 +5,7 @@ from pathlib import Path
 from .connection import open_connection
 
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 
 
 SCHEMA_SQL = """
@@ -1234,6 +1234,69 @@ CREATE TABLE IF NOT EXISTS grounded_qa_answer_unit_subquestions (
     UNIQUE(qa_answer_unit_pk, qa_subquestion_pk)
 );
 
+-- Stage 13.4.1 conversational session foundation. Session turns wrap immutable
+-- grounded_qa_runs; prior turns are never copied into grounded evidence.
+CREATE TABLE IF NOT EXISTS grounded_qa_sessions (
+    qa_session_pk TEXT PRIMARY KEY,
+    search_corpus_run_pk TEXT NOT NULL REFERENCES search_corpus_runs(search_corpus_run_pk) ON DELETE RESTRICT,
+    default_lecture_id TEXT,
+    contract_version TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ACTIVE','CLOSED')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    closed_at TEXT,
+    CHECK ((status='CLOSED' AND closed_at IS NOT NULL) OR (status='ACTIVE' AND closed_at IS NULL))
+);
+
+CREATE TABLE IF NOT EXISTS grounded_qa_session_turns (
+    qa_turn_pk TEXT PRIMARY KEY,
+    qa_session_pk TEXT NOT NULL REFERENCES grounded_qa_sessions(qa_session_pk) ON DELETE CASCADE,
+    turn_number INTEGER NOT NULL CHECK (turn_number > 0),
+    user_message TEXT NOT NULL CHECK (length(trim(user_message)) > 0),
+    lecture_id TEXT,
+    qa_run_pk TEXT UNIQUE REFERENCES grounded_qa_runs(qa_run_pk) ON DELETE RESTRICT,
+    status TEXT NOT NULL CHECK (status IN ('PREPARED','COMPLETED','FAILED')),
+    error_code TEXT,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE(qa_session_pk, turn_number),
+    CHECK ((status='COMPLETED' AND qa_run_pk IS NOT NULL AND completed_at IS NOT NULL) OR status<>'COMPLETED'),
+    CHECK ((status='FAILED' AND error_code IS NOT NULL AND completed_at IS NOT NULL) OR status<>'FAILED')
+);
+
+CREATE TABLE IF NOT EXISTS grounded_qa_turn_resolutions (
+    qa_turn_resolution_pk TEXT PRIMARY KEY,
+    qa_turn_pk TEXT NOT NULL UNIQUE REFERENCES grounded_qa_session_turns(qa_turn_pk) ON DELETE CASCADE,
+    resolution_mode TEXT NOT NULL CHECK (resolution_mode IN ('DIRECT','CONTEXT_RESOLVED','UNRESOLVED')),
+    resolver_version TEXT NOT NULL,
+    resolver_prompt_version TEXT NOT NULL,
+    original_message TEXT NOT NULL CHECK (length(trim(original_message)) > 0),
+    resolved_question TEXT,
+    context_snapshot_json TEXT NOT NULL DEFAULT '{}',
+    resolver_output_json TEXT,
+    provider_call_count INTEGER NOT NULL DEFAULT 0 CHECK (provider_call_count >= 0),
+    input_tokens INTEGER CHECK (input_tokens IS NULL OR input_tokens >= 0),
+    output_tokens INTEGER CHECK (output_tokens IS NULL OR output_tokens >= 0),
+    estimated_cost_usd REAL CHECK (estimated_cost_usd IS NULL OR estimated_cost_usd >= 0),
+    request_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    CHECK ((resolution_mode IN ('DIRECT','CONTEXT_RESOLVED') AND resolved_question IS NOT NULL)
+        OR resolution_mode='UNRESOLVED')
+);
+
+CREATE TABLE IF NOT EXISTS grounded_qa_turn_context_refs (
+    qa_turn_context_ref_pk TEXT PRIMARY KEY,
+    qa_turn_pk TEXT NOT NULL REFERENCES grounded_qa_session_turns(qa_turn_pk) ON DELETE CASCADE,
+    source_turn_pk TEXT NOT NULL REFERENCES grounded_qa_session_turns(qa_turn_pk) ON DELETE RESTRICT,
+    position INTEGER NOT NULL CHECK (position > 0),
+    context_role TEXT NOT NULL CHECK (context_role IN ('USER_MESSAGE','ANSWER_REFERENT','LECTURE_REFERENT','CONCEPT_REFERENT','RELATION_REFERENT')),
+    referent_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(qa_turn_pk, position),
+    UNIQUE(qa_turn_pk, source_turn_pk, context_role)
+);
+
 CREATE TABLE IF NOT EXISTS pipeline_runs (
     pipeline_run_pk TEXT PRIMARY KEY,
     lecture_pk TEXT NOT NULL REFERENCES lectures(lecture_pk) ON DELETE RESTRICT,
@@ -1323,6 +1386,14 @@ CREATE INDEX IF NOT EXISTS idx_grounded_qa_retrieval_steps_run_position
     ON grounded_qa_retrieval_steps(qa_run_pk, position);
 CREATE INDEX IF NOT EXISTS idx_grounded_qa_comparisons_run
     ON grounded_qa_comparisons(qa_run_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_sessions_corpus_created
+    ON grounded_qa_sessions(search_corpus_run_pk, created_at);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_session_turns_session_number
+    ON grounded_qa_session_turns(qa_session_pk, turn_number);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_session_turns_qa_run
+    ON grounded_qa_session_turns(qa_run_pk);
+CREATE INDEX IF NOT EXISTS idx_grounded_qa_turn_context_refs_turn
+    ON grounded_qa_turn_context_refs(qa_turn_pk, position);
 
 CREATE INDEX IF NOT EXISTS idx_pipeline_runs_lecture_created
     ON pipeline_runs(lecture_pk, created_at);
