@@ -509,3 +509,9 @@ Stage 13.4.2 adds bounded conversational query resolution on top of the Stage 13
 Conversation context is **not evidence**. The resolver receives prior user messages, prior resolved questions, and lecture-scope metadata only; prior assistant answer text and citations are deliberately excluded. Every borrowed referent is persisted in `grounded_qa_turn_context_refs`. If a follow-up cannot be resolved safely, the turn is stored as `UNRESOLVED` with a clarification question and no grounded-Q&A run is created.
 
 Stage 13.4.2 bumps LectureVault to 0.29.0 and keeps SQLite schema v22 unchanged. See `APPLY_STAGE1342.md`, `STAGE1342_AUDIT.md`, `STAGE134_CONTRACT.md`, and `STAGE134_IMPLEMENTATION_PLAN.md`.
+
+## Stage 13.4.3 — Conversational Grounding Hardening
+
+Stage 13.4.3 hardens the conversational grounded-Q&A path for study use. Common lecture-only and comparison follow-ups are resolved deterministically with zero resolver-provider calls when the prior topic/lecture can be recovered safely. A user response to an immediately preceding clarification can also be normalized into a standalone question without reusing the prior assistant answer as evidence.
+
+Failed/unresolved turns are excluded from the normal referent chain, prior assistant answer/citation text remains outside resolver context, Korean lecture identifiers followed by postpositions are scoped correctly, and exact-repeat deterministic follow-ups still create immutable session turns while reusing the underlying grounded-Q&A run. Stage 13.4.3 bumps LectureVault to 0.30.0 and keeps SQLite schema v22 unchanged. See `APPLY_STAGE1343.md`, `STAGE1343_AUDIT.md`, `STAGE134_CONTRACT.md`, and `STAGE134_IMPLEMENTATION_PLAN.md`.

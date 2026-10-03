@@ -15,10 +15,12 @@ from .models import GroundedQAResult
 from .service import GroundedQAService
 
 
-SESSION_CONTRACT_VERSION = "stage1342-conversation-session-v2"
+SESSION_CONTRACT_VERSION = "stage1343-conversation-session-v3"
 DIRECT_RESOLVER_VERSION = "stage1341-direct-resolver-v1"
 DIRECT_RESOLVER_PROMPT_VERSION = "none"
 FOLLOWUP_RESOLVER_VERSION = "stage1342-followup-resolver-v1"
+DETERMINISTIC_FOLLOWUP_RESOLVER_VERSION = "stage1343-deterministic-followup-v1"
+CLARIFICATION_RECOVERY_VERSION = "stage1343-clarification-recovery-v1"
 MAX_CONTEXT_TURNS = 6
 _CONTEXT_ROLES = {
     "USER_MESSAGE",
@@ -459,6 +461,28 @@ class QASessionStore:
             ).fetchall()
         return tuple(self._context_ref(row) for row in rows)
 
+    def latest_unresolved_turn(self, qa_session_pk: str) -> tuple[StoredQATurn, StoredTurnResolution] | None:
+        """Return the latest safely-unresolved turn, if it is the session tail."""
+        with open_connection(self.db_path) as conn:
+            turn_row = conn.execute(
+                """SELECT * FROM grounded_qa_session_turns
+                   WHERE qa_session_pk=? ORDER BY turn_number DESC LIMIT 1""",
+                (qa_session_pk,),
+            ).fetchone()
+            if (
+                turn_row is None
+                or turn_row["status"] != "FAILED"
+                or turn_row["error_code"] != "FOLLOWUP_UNRESOLVED"
+            ):
+                return None
+            resolution_row = conn.execute(
+                "SELECT * FROM grounded_qa_turn_resolutions WHERE qa_turn_pk=?",
+                (turn_row["qa_turn_pk"],),
+            ).fetchone()
+        if resolution_row is None:
+            return None
+        return self._turn(turn_row), self._resolution(resolution_row)
+
     def prior_context(self, qa_session_pk: str, *, limit: int = MAX_CONTEXT_TURNS) -> tuple[dict[str, Any], ...]:
         with open_connection(self.db_path) as conn:
             rows = conn.execute(
@@ -537,7 +561,7 @@ class ConversationalQAService:
 
     @staticmethod
     def _lecture_tokens(text: str) -> set[str]:
-        return {token.upper() for token in re.findall(r"\bL\d+\b", text, flags=re.I)}
+        return {token.upper() for token in re.findall(r"L\d+", text, flags=re.I)}
 
     @classmethod
     def _unique_scoped_lecture_id(
@@ -553,6 +577,140 @@ class ConversationalQAService:
             if token in cls._lecture_tokens(lecture_id)
         ]
         return matches[0] if len(matches) == 1 else None
+
+    @staticmethod
+    def _question_topic(text: str) -> str | None:
+        """Extract only conservative, surface-form topics for deterministic follow-ups."""
+        compact = " ".join(text.strip().split()).strip(" ?？.!。")
+        if not compact:
+            return None
+        without_lecture = re.sub(r"(?:[A-Z0-9]+-)*L\d+", " ", compact, flags=re.I)
+        without_lecture = " ".join(without_lecture.split()).strip(" ,:;-/")
+        without_lecture = re.sub(r"^(?:에서는|에선|에서|은|는)\s*", "", without_lecture)
+        patterns = (
+            r"^(.{1,80}?)(?:이|가|은|는)\s*(?:뭐야|뭔가|뭔데|무엇(?:이야|인가)?|어떤 개념(?:이야|인가)?)$",
+            r"^(.{1,80}?)의\s*(?:정의|뜻|의미)(?:가|는)?\s*(?:뭐야|무엇(?:이야|인가)?|뭔데)?$",
+            r"^(?:what\s+is|define|explain)\s+(.{1,80}?)$",
+            r"^how\s+is\s+(.{1,80}?)\s+(?:defined|described|explained).*$",
+        )
+        for pattern in patterns:
+            match = re.match(pattern, without_lecture, flags=re.I)
+            if match:
+                value = match.group(1).strip(" '‘’\"“”")
+                if value and len(value) <= 80:
+                    return value
+        return None
+
+    def _prior_topic(self, prior_turn: dict[str, Any]) -> str | None:
+        for ref in reversed(self.store.list_context_refs(str(prior_turn["qa_turn_pk"]))):
+            if ref.context_role != "CONCEPT_REFERENT":
+                continue
+            try:
+                value = json.loads(ref.referent_json).get("text")
+            except Exception:
+                value = None
+            if value:
+                return str(value).strip()
+        return self._question_topic(str(prior_turn.get("resolved_question") or "")) or self._question_topic(
+            str(prior_turn.get("user_message") or "")
+        )
+
+    @classmethod
+    def _lecture_id_for_token(cls, token: str, allowed_lecture_ids: tuple[str, ...]) -> str | None:
+        normalized = token.upper()
+        matches = [lecture_id for lecture_id in allowed_lecture_ids if normalized in cls._lecture_tokens(lecture_id)]
+        return matches[0] if len(matches) == 1 else None
+
+    def _prior_lecture(self, prior_turn: dict[str, Any], allowed_lecture_ids: tuple[str, ...]) -> str | None:
+        if prior_turn.get("lecture_id") in allowed_lecture_ids:
+            return str(prior_turn["lecture_id"])
+        text = f"{prior_turn.get('resolved_question') or ''} {prior_turn.get('user_message') or ''}"
+        tokens = self._lecture_tokens(text)
+        if len(tokens) != 1:
+            return None
+        return self._lecture_id_for_token(next(iter(tokens)), allowed_lecture_ids)
+
+    def _deterministic_followup(
+        self, *, current_message: str, prior_turns: tuple[dict[str, Any], ...],
+        allowed_lecture_ids: tuple[str, ...],
+    ) -> tuple[str, tuple[dict[str, Any], ...], str] | None:
+        if not prior_turns:
+            return None
+        text = " ".join(current_message.strip().split())
+        latest = prior_turns[-1]
+        topic = self._prior_topic(latest)
+        if not topic:
+            return None
+
+        lecture_only = re.fullmatch(
+            r"(?:그럼\s*)?(L\d+)\s*(?:에서는|에선|은|는)?\s*[?？]?",
+            text,
+            flags=re.I,
+        )
+        if lecture_only:
+            lecture_id = self._lecture_id_for_token(lecture_only.group(1), allowed_lecture_ids)
+            if lecture_id is None:
+                return None
+            resolved = f"{lecture_id}에서는 {topic}를 어떻게 설명했어?"
+            refs = ({
+                "source_turn_pk": latest["qa_turn_pk"],
+                "context_role": "CONCEPT_REFERENT",
+                "referent": {
+                    "text": topic,
+                    "source_turn_number": latest["turn_number"],
+                    "basis": "prior_user_or_resolved_question",
+                },
+            },)
+            return resolved, refs, "Recovered the prior topic and applied the explicit current lecture scope."
+
+        compare_match = re.fullmatch(
+            r"(L\d+)\s*(?:이랑|과|와|하고)?\s*(?:비교하면|비교해보면|비교해\s*보면)\s*[?？]?",
+            text,
+            flags=re.I,
+        )
+        if compare_match:
+            target_lecture = self._lecture_id_for_token(compare_match.group(1), allowed_lecture_ids)
+            prior_lecture = self._prior_lecture(latest, allowed_lecture_ids)
+            if target_lecture is None or prior_lecture is None or target_lecture == prior_lecture:
+                return None
+            resolved = f"{prior_lecture}에서의 {topic}를 {target_lecture}과 비교하면 어떻게 다른가?"
+            refs = (
+                {
+                    "source_turn_pk": latest["qa_turn_pk"],
+                    "context_role": "LECTURE_REFERENT",
+                    "referent": {
+                        "text": prior_lecture,
+                        "source_turn_number": latest["turn_number"],
+                        "basis": "prior_user_or_resolved_question",
+                    },
+                },
+                {
+                    "source_turn_pk": latest["qa_turn_pk"],
+                    "context_role": "CONCEPT_REFERENT",
+                    "referent": {
+                        "text": topic,
+                        "source_turn_number": latest["turn_number"],
+                        "basis": "prior_user_or_resolved_question",
+                    },
+                },
+            )
+            return resolved, refs, "Recovered the prior lecture/topic and applied the explicit comparison target."
+        return None
+
+    @staticmethod
+    def _clarification_response_question(message: str) -> str | None:
+        text = " ".join(message.strip().split()).strip()
+        korean = re.fullmatch(r"(.{1,100}?)(?:을|를)?\s*(?:말한|물어본|질문한)\s*거야[.!?？]?", text)
+        if korean:
+            target = korean.group(1).strip(" ,:;-/")
+            if target:
+                return f"{target}를 설명해줘."
+        english = re.fullmatch(r"(?:i\s+mean|i\s+meant|i(?:'m| am)\s+asking\s+about)\s+(.{1,100}?)[.!?]?", text, re.I)
+        if english:
+            target = english.group(1).strip(" ,:;-/")
+            if target:
+                return f"Explain {target}."
+        return None
 
     @classmethod
     def _validate_resolver_payload(
@@ -673,7 +831,13 @@ class ConversationalQAService:
         session = self.store.get_session(qa_session_pk)
         if session is None:
             raise KeyError(f"Q&A session not found: {qa_session_pk}")
-        if not self._needs_context_resolution(message):
+        latest_unresolved = self.store.latest_unresolved_turn(qa_session_pk)
+        clarification_question = (
+            self._clarification_response_question(message)
+            if latest_unresolved is not None else None
+        )
+        needs_context = self._needs_context_resolution(message)
+        if not needs_context and clarification_question is None:
             return self.ask_direct(
                 qa_session_pk=qa_session_pk, message=message,
                 lecture_id=lecture_id, reuse=reuse,
@@ -699,6 +863,73 @@ class ConversationalQAService:
             "answer_text_included": False,
             "citation_text_included": False,
         }
+
+        if clarification_question is not None and latest_unresolved is not None:
+            source_turn, source_resolution = latest_unresolved
+            snapshot["clarification_source"] = {
+                "turn_number": source_turn.turn_number,
+                "qa_turn_pk": source_turn.qa_turn_pk,
+                "user_message": source_turn.user_message,
+                "clarification_question": ConversationalTurnResult(
+                    session=session, turn=source_turn, resolution=source_resolution, qa_result=None,
+                ).clarification_question,
+            }
+            ref = {
+                "source_turn_pk": source_turn.qa_turn_pk,
+                "context_role": "USER_MESSAGE",
+                "referent": {
+                    "text": source_turn.user_message,
+                    "source_turn_number": source_turn.turn_number,
+                    "basis": "prior_unresolved_turn",
+                },
+            }
+            payload = {
+                "status": "RESOLVED",
+                "resolved_question": clarification_question,
+                "rationale": "The current message supplies the missing target requested by the immediately preceding clarification.",
+                "clarification_question": None,
+                "context_refs": [{
+                    "source_turn_number": source_turn.turn_number,
+                    "context_role": "USER_MESSAGE",
+                    "referent": source_turn.user_message,
+                }],
+                "deterministic_rule": "CLARIFICATION_RESPONSE",
+            }
+            resolution = self.store.save_resolution(
+                qa_turn_pk=turn.qa_turn_pk,
+                resolution_mode="CONTEXT_RESOLVED",
+                resolver_version=CLARIFICATION_RECOVERY_VERSION,
+                resolver_prompt_version="none",
+                original_message=turn.user_message,
+                resolved_question=clarification_question,
+                context_snapshot=snapshot,
+                resolver_output=payload,
+                provider_call_count=0,
+                input_tokens=0,
+                output_tokens=0,
+                estimated_cost_usd=0.0,
+                request_ids=(),
+                context_refs=(ref,),
+            )
+            try:
+                result = self.qa.ask(
+                    search_corpus_run_pk=session.search_corpus_run_pk,
+                    question=clarification_question,
+                    lecture_id=turn.lecture_id,
+                    reuse=reuse,
+                )
+                turn = self.store.complete_turn(turn.qa_turn_pk, result.qa_run_pk)
+            except Exception as exc:
+                self.store.fail_turn(
+                    turn.qa_turn_pk,
+                    error_code="GROUNDED_QA_FAILED",
+                    error_message=str(exc),
+                )
+                raise
+            return ConversationalTurnResult(
+                session=session, turn=turn, resolution=resolution, qa_result=result,
+            )
+
         if not prior:
             payload = {
                 "status": "UNRESOLVED",
@@ -733,6 +964,67 @@ class ConversationalQAService:
             )
 
         allowed_lecture_ids = self.store.allowed_lecture_ids(session.search_corpus_run_pk)
+        deterministic = self._deterministic_followup(
+            current_message=turn.user_message,
+            prior_turns=prior,
+            allowed_lecture_ids=allowed_lecture_ids,
+        )
+        if deterministic is not None:
+            resolved, refs, rationale = deterministic
+            payload = {
+                "status": "RESOLVED",
+                "resolved_question": resolved,
+                "rationale": rationale,
+                "clarification_question": None,
+                "context_refs": [
+                    {
+                        "source_turn_number": ref["referent"]["source_turn_number"],
+                        "context_role": ref["context_role"],
+                        "referent": ref["referent"]["text"],
+                    }
+                    for ref in refs
+                ],
+                "deterministic_rule": "BOUNDED_FOLLOWUP",
+            }
+            resolution = self.store.save_resolution(
+                qa_turn_pk=turn.qa_turn_pk,
+                resolution_mode="CONTEXT_RESOLVED",
+                resolver_version=DETERMINISTIC_FOLLOWUP_RESOLVER_VERSION,
+                resolver_prompt_version="none",
+                original_message=turn.user_message,
+                resolved_question=resolved,
+                context_snapshot=snapshot,
+                resolver_output=payload,
+                provider_call_count=0,
+                input_tokens=0,
+                output_tokens=0,
+                estimated_cost_usd=0.0,
+                request_ids=(),
+                context_refs=refs,
+            )
+            if lecture_id is None:
+                inferred_lecture_id = self._unique_scoped_lecture_id(resolved, allowed_lecture_ids)
+                if inferred_lecture_id is not None and inferred_lecture_id != turn.lecture_id:
+                    turn = self.store.set_turn_lecture_id(turn.qa_turn_pk, inferred_lecture_id)
+            try:
+                result = self.qa.ask(
+                    search_corpus_run_pk=session.search_corpus_run_pk,
+                    question=resolved,
+                    lecture_id=turn.lecture_id,
+                    reuse=reuse,
+                )
+                turn = self.store.complete_turn(turn.qa_turn_pk, result.qa_run_pk)
+            except Exception as exc:
+                self.store.fail_turn(
+                    turn.qa_turn_pk,
+                    error_code="GROUNDED_QA_FAILED",
+                    error_message=str(exc),
+                )
+                raise
+            return ConversationalTurnResult(
+                session=session, turn=turn, resolution=resolution, qa_result=result,
+            )
+
         resolver = getattr(self.backend, "resolve_followup", None)
         if resolver is None:
             self.store.fail_turn(

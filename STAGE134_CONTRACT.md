@@ -9,7 +9,7 @@ Previous turns may help resolve what the current user means, but **only current-
 ## Slices
 1. **Stage 13.4.1 Session Foundation** — immutable session/turn/resolution history; DIRECT turns only.
 2. **Stage 13.4.2 Follow-up Resolver** — resolve ellipsis/anaphora from a closed referent catalog derived from prior grounded turns.
-3. **Stage 13.4.3 Conversational Grounding Hardening** — resolver audit, ambiguity handling, context/reuse regression, end-to-end follow-up acceptance.
+3. **Stage 13.4.3 Conversational Grounding Hardening** — deterministic provider-free follow-ups, clarification recovery, referent-chain isolation, answer-leakage adversarial checks, context/reuse regression, and end-to-end acceptance.
 
 ## Session contract
 - A session is pinned to one completed `search_corpus_run_pk`.
@@ -28,3 +28,11 @@ Previous turns may help resolve what the current user means, but **only current-
 - Resolver output is never citation eligible.
 - Every factual answer unit still passes Stage 13.2 grounding and Stage 13.3 provenance/coverage checks.
 - Existing `ANSWERED / HELD / ABSTAINED` semantics are unchanged.
+
+
+## Stage 13.4.3 hardening invariants
+- If an explicit lecture/comparison follow-up can be resolved from surface-form prior topic/lecture metadata, resolution is deterministic and resolver provider calls remain zero.
+- An immediately preceding `FOLLOWUP_UNRESOLVED` turn may only help interpret a clarification response; its assistant-generated clarification text is never evidence.
+- Failed/unresolved turns are excluded from the normal completed-turn referent chain.
+- Prior assistant answer/citation text never enters resolver payloads, context snapshots, or new evidence contexts.
+- Every recovered standalone question still executes the existing grounded retrieval and verification pipeline.

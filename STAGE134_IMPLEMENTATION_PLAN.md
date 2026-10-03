@@ -16,7 +16,9 @@
 
 ## 13.4.3 — Conversational Grounding Hardening
 - ambiguous/unresolvable follow-up handling
-- provider-free paths where deterministic resolution is sufficient
+- provider-free lecture/comparison follow-up paths when deterministic resolution is sufficient
+- clarification-response recovery after a safe unresolved turn
+- failed/unresolved-turn referent-chain isolation
 - exact-repeat and session-aware audit/reconstruction
-- adversarial tests preventing prior answer leakage into citations
+- adversarial tests preventing prior answer leakage into resolver context or citations
 - live multi-turn acceptance
