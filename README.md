@@ -501,3 +501,11 @@ Stage 13.3.3 bumps LectureVault to 0.27.0 while retaining SQLite schema v21. It 
 LectureVault now supports persistent grounded-Q&A sessions. A session is pinned to a completed search corpus and stores immutable user turns, direct query resolution, and links to the existing grounded Q&A run history. Stage 13.4.1 intentionally does **not** resolve conversational follow-ups yet: every `ask-session` turn uses the current message verbatim and does not treat prior conversation text as evidence.
 
 Commands: `start-qa-session`, `ask-session`, `list-qa-sessions`, `show-qa-session`, `close-qa-session`.
+
+## Stage 13.4.2 — Conversational Follow-up Resolver
+
+Stage 13.4.2 adds bounded conversational query resolution on top of the Stage 13.4.1 session layer. Self-contained session messages remain provider-free `DIRECT` resolutions. Follow-up fragments such as `그럼 L9001에서는?` or `L01이랑 비교하면?` can use up to six prior completed turns to reconstruct one standalone question before the normal grounded retrieval/Q&A pipeline runs again.
+
+Conversation context is **not evidence**. The resolver receives prior user messages, prior resolved questions, and lecture-scope metadata only; prior assistant answer text and citations are deliberately excluded. Every borrowed referent is persisted in `grounded_qa_turn_context_refs`. If a follow-up cannot be resolved safely, the turn is stored as `UNRESOLVED` with a clarification question and no grounded-Q&A run is created.
+
+Stage 13.4.2 bumps LectureVault to 0.29.0 and keeps SQLite schema v22 unchanged. See `APPLY_STAGE1342.md`, `STAGE1342_AUDIT.md`, `STAGE134_CONTRACT.md`, and `STAGE134_IMPLEMENTATION_PLAN.md`.

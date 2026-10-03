@@ -2018,7 +2018,28 @@ def _print_session_qa_result(repo, result) -> None:
     print(f"qa_turn_pk={result.turn.qa_turn_pk}")
     print(f"turn_number={result.turn.turn_number}")
     print(f"resolution_mode={result.resolution.resolution_mode}")
+    print(f"resolver_provider_call_count={result.resolution.provider_call_count}")
+    print(f"resolver_input_tokens={'' if result.resolution.input_tokens is None else result.resolution.input_tokens}")
+    print(f"resolver_output_tokens={'' if result.resolution.output_tokens is None else result.resolution.output_tokens}")
+    print(f"resolver_estimated_cost_usd={'' if result.resolution.estimated_cost_usd is None else f'{result.resolution.estimated_cost_usd:.6f}'}")
+    print(f"resolver_request_ids={result.resolution.request_ids_json}")
     print(f"resolved_question={result.resolution.resolved_question or ''}")
+    refs = QASessionStore(repo.db_path).list_context_refs(result.turn.qa_turn_pk)
+    print(f"context_ref_count={len(refs)}")
+    for ref in refs:
+        print(
+            f"context_ref={ref.position}|source_turn_pk={ref.source_turn_pk}|"
+            f"role={ref.context_role}|referent={ref.referent_json}"
+        )
+    if qa is None:
+        print("qa_run_pk=")
+        print("outcome=UNRESOLVED")
+        print("provider_call_count=0")
+        print("clarification_required=true")
+        print(f"clarification_question={result.clarification_question or ''}")
+        if result.turn.error_message:
+            print(f"reason={result.turn.error_message}")
+        return
     print(f"qa_run_pk={qa.qa_run_pk}")
     print(f"search_corpus_run_pk={qa.search_corpus_run_pk}")
     print(f"outcome={qa.outcome}")
@@ -2078,7 +2099,7 @@ def cmd_ask_session(args: argparse.Namespace) -> int:
     backend = OpenAIGroundedQABackend(config=app_config.grounded_qa)
     result = ConversationalQAService(
         repository=repo, config=app_config.grounded_qa, backend=backend,
-    ).ask_direct(
+    ).ask(
         qa_session_pk=args.qa_session_pk,
         message=args.message,
         lecture_id=args.lecture_id,
@@ -2140,6 +2161,18 @@ def cmd_show_qa_session(args: argparse.Namespace) -> int:
         print(f"user_message={turn.turn_number}|{turn.user_message}")
         if resolution is not None:
             print(f"resolved_question={turn.turn_number}|{resolution.resolved_question or ''}")
+            print(
+                f"resolver_usage={turn.turn_number}|provider_calls={resolution.provider_call_count}|"
+                f"input_tokens={'' if resolution.input_tokens is None else resolution.input_tokens}|"
+                f"output_tokens={'' if resolution.output_tokens is None else resolution.output_tokens}|"
+                f"estimated_cost_usd={'' if resolution.estimated_cost_usd is None else f'{resolution.estimated_cost_usd:.6f}'}|"
+                f"request_ids={resolution.request_ids_json}"
+            )
+            for ref in store.list_context_refs(turn.qa_turn_pk):
+                print(
+                    f"context_ref={turn.turn_number}:{ref.position}|source_turn_pk={ref.source_turn_pk}|"
+                    f"role={ref.context_role}|referent={ref.referent_json}"
+                )
         if qa_run is not None and qa_run.answer_text is not None:
             print(f"answer={turn.turn_number}|{qa_run.answer_text}")
         if turn.status == "FAILED":
@@ -3189,7 +3222,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ask_session_cmd = sub.add_parser(
         "ask-session",
-        help="Ask one Stage 13.4.1 DIRECT session turn; prior turns are not used as evidence",
+        help="Ask a Stage 13.4 conversational turn with bounded follow-up resolution; prior turns are never evidence",
     )
     ask_session_cmd.add_argument("--qa-session-pk", required=True)
     ask_session_cmd.add_argument("--message", required=True)

@@ -72,6 +72,47 @@ _COMPARISON_SCHEMA: dict[str, Any] = {
 }
 
 
+FOLLOWUP_RESOLVER_PROMPT_VERSION = "stage1342-followup-resolver-v1"
+
+_FOLLOWUP_RESOLVER_SYSTEM = """You are LectureVault's bounded conversational follow-up resolver.
+Your only job is to rewrite the CURRENT_MESSAGE into a standalone question when prior turn metadata is required.
+Prior assistant answers are deliberately absent and MUST NOT be invented, reconstructed, or treated as evidence.
+Use only CURRENT_MESSAGE plus PRIOR_TURNS supplied in INPUT_JSON. Do not add factual answers or outside knowledge.
+If CURRENT_MESSAGE is already self-contained, it should not normally be sent to you.
+For a resolvable follow-up, return RESOLVED with one standalone resolved_question and context_refs pointing only to prior turn numbers that were actually needed.
+context_refs are ONLY for information borrowed from PRIOR_TURNS. Do not create a context_ref for a lecture/topic already supplied in CURRENT_MESSAGE.
+For an ambiguous fragment such as a bare pronoun with no recoverable topic or operation, return UNRESOLVED and a concise clarification_question.
+Never invent a lecture identifier, topic, comparison target, or relation that is absent from CURRENT_MESSAGE or PRIOR_TURNS.
+"""
+
+_FOLLOWUP_RESOLVER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["status", "resolved_question", "rationale", "clarification_question", "context_refs"],
+    "properties": {
+        "status": {"type": "string", "enum": ["RESOLVED", "UNRESOLVED"]},
+        "resolved_question": {"type": ["string", "null"]},
+        "rationale": {"type": "string", "minLength": 1},
+        "clarification_question": {"type": ["string", "null"]},
+        "context_refs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["source_turn_number", "context_role", "referent"],
+                "properties": {
+                    "source_turn_number": {"type": "integer", "minimum": 1},
+                    "context_role": {
+                        "type": "string",
+                        "enum": ["USER_MESSAGE", "LECTURE_REFERENT", "CONCEPT_REFERENT", "RELATION_REFERENT"],
+                    },
+                    "referent": {"type": "string", "minLength": 1},
+                },
+            },
+        },
+    },
+}
+
 _PLANNER_SYSTEM = """You are LectureVault's retrieval query planner.
 Plan where LectureVault should look; do NOT answer the user's question and do NOT add facts.
 You may use only anchor_id values supplied in seed_anchor_catalog and only the allowed operation/relation vocabularies.
@@ -173,6 +214,11 @@ class BackendCall:
 
 
 class GroundedQABackend(Protocol):
+    def resolve_followup(
+        self, *, current_message: str, prior_turns: tuple[dict[str, Any], ...],
+        allowed_lecture_ids: tuple[str, ...],
+    ) -> BackendCall: ...
+
     def plan(
         self, *, question: str, lecture_id: str | None, seed_catalog: tuple[SeedAnchor, ...],
     ) -> BackendCall: ...
@@ -264,6 +310,22 @@ class OpenAIGroundedQABackend:
             estimated_cost_usd=self._cost(inp, out),
             request_ids=(str(req_id),) if req_id else (),
             latency_ms=latency_ms,
+        )
+
+    def resolve_followup(
+        self, *, current_message: str, prior_turns: tuple[dict[str, Any], ...],
+        allowed_lecture_ids: tuple[str, ...],
+    ) -> BackendCall:
+        return self._call(
+            system=_FOLLOWUP_RESOLVER_SYSTEM,
+            payload={
+                "current_message": current_message,
+                "prior_turns": list(prior_turns),
+                "allowed_lecture_ids": list(allowed_lecture_ids),
+                "resolver_prompt_version": FOLLOWUP_RESOLVER_PROMPT_VERSION,
+            },
+            schema_name="lecturevault_stage1342_followup_resolution",
+            schema=_FOLLOWUP_RESOLVER_SCHEMA,
         )
 
     def plan(
