@@ -19,6 +19,7 @@ from lecturevault.config import (
 from lecturevault.db.repository import LectureVaultRepository
 from lecturevault.db.schema import initialize_database
 from lecturevault.logging_config import configure_logging
+from lecturevault.maintenance.purge import LecturePurgeService
 from lecturevault.lexicon.processor import CourseLexiconProcessor
 from lecturevault.lexicon.router import LexiconRouter
 from lecturevault.lexicon.semantic_router import OpenAISemanticLexiconRouter
@@ -2666,6 +2667,53 @@ def cmd_show_lecture(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def cmd_purge_lectures(args: argparse.Namespace) -> int:
+    app_config = load_app_config(args.config)
+    configure_logging(app_config)
+    service = LecturePurgeService(
+        db_path=app_config.paths.db_path,
+        data_dir=app_config.paths.data_dir,
+    )
+    plan = service.plan(
+        course_code=args.course,
+        term=args.term,
+        keep_lecture_ids=args.keep_lecture_id,
+    )
+
+    mode = "EXECUTE" if args.confirm else "DRY_RUN"
+    print(f"mode={mode}")
+    print(f"course={plan.course_code}/{plan.term}")
+    for lecture_id in plan.keep_lecture_ids:
+        print(f"keep_lecture={lecture_id}")
+    for lecture_id in plan.purge_lecture_ids:
+        print(f"purge_lecture={lecture_id}")
+    for corpus_pk in plan.contaminated_search_corpus_run_pks:
+        print(f"purge_search_corpus_run_pk={corpus_pk}")
+    print(f"purge_lecture_count={len(plan.purge_lecture_ids)}")
+    print(f"purge_row_count={plan.total_rows}")
+    for table, count in sorted(plan.row_counts.items()):
+        print(f"row_count={table}|{count}")
+    for path in plan.managed_paths:
+        print(f"managed_path_to_quarantine={path}")
+    for path in plan.external_paths:
+        print(f"external_path_preserved={path}")
+
+    if not args.confirm:
+        print("dry_run=true")
+        print("next=Re-run the exact command with --confirm after reviewing every purge_lecture and path.")
+        return 0
+
+    result = service.execute(plan)
+    print("dry_run=false")
+    print(f"backup_path={result.backup_path}")
+    print(f"quarantine_dir={result.quarantine_dir}")
+    print(f"moved_path_count={len(result.moved_paths)}")
+    for source, destination in result.moved_paths:
+        print(f"quarantined={source}|{destination}")
+    print("purge_status=COMPLETED")
+    return 0
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="lecturevault")
     parser.add_argument("--config", default="config/app.yaml")
@@ -3400,6 +3448,26 @@ def build_parser() -> argparse.ArgumentParser:
     unbind.add_argument("--lecture-id", required=True)
     unbind.add_argument("--resource-pk", required=True)
     unbind.set_defaults(func=cmd_unbind_resource)
+
+
+    purge = sub.add_parser(
+        "purge-lectures",
+        help="Dry-run or purge all lectures in one course/term except explicitly preserved lecture IDs",
+    )
+    purge.add_argument("--course", required=True)
+    purge.add_argument("--term", required=True)
+    purge.add_argument(
+        "--keep-lecture-id",
+        action="append",
+        required=True,
+        help="Lecture ID to preserve; repeat to preserve multiple lectures",
+    )
+    purge.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Execute the reviewed purge; without this flag the command is read-only",
+    )
+    purge.set_defaults(func=cmd_purge_lectures)
 
     show = sub.add_parser("show-lecture", help="Show lecture recording/job/marker status")
     show.add_argument("--lecture-id", required=True)

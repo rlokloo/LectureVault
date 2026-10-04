@@ -519,3 +519,19 @@ Failed/unresolved turns are excluded from the normal referent chain, prior assis
 ## Study-ready GUI observability maintenance (0.30.1)
 
 LectureVault 0.30.1 keeps SQLite schema v22 unchanged and makes Recorder GUI activity observable through the existing logging pipeline. Running `lecturevault gui` from Git Bash now emits structured INFO/ERROR events for GUI startup/shutdown, external-audio import, Stage 3 processing, recording lifecycle, markers, resource preparation/binding, and existing-lecture resource management. The same events are appended to `logs/lecturevault.log`; exception paths retain stack traces in both terminal and file logs.
+
+
+## Selective lecture purge maintenance (0.30.2)
+
+LectureVault 0.30.2 keeps SQLite schema v22 unchanged and adds an explicit `purge-lectures` maintenance command for cleaning development/test lectures without dropping the whole data store. The command is read-only by default and requires at least one `--keep-lecture-id`. It computes a foreign-key-aware deletion plan, invalidates any immutable Search Corpus containing a purged lecture together with dependent grounded-Q&A/session history, preserves shared course resources/lexicon data, backs up the SQLite database before execution, and moves project-managed files into `data/purge_archive/<timestamp>/` instead of erasing them. Paths outside `data/` (for example an external Obsidian vault) are reported as `external_path_preserved` and are never deleted automatically.
+
+Example dry-run:
+
+```bash
+lecturevault purge-lectures \
+  --course TSDA \
+  --term 2026F \
+  --keep-lecture-id TSDA-2026F-20260910-L01
+```
+
+After reviewing every `purge_lecture`, row count, contaminated Search Corpus, and file path, repeat the exact command with `--confirm` to execute it. Execution writes a database backup under `data/backups/` and reports the quarantine directory used for moved files.
