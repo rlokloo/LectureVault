@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+import logging
 import sys
 
 from lecturevault.audio.importer import ExternalAudioImporter, ExternalAudioImportResult
@@ -16,6 +17,8 @@ from lecturevault.resources.selection import ResourceSelectionModel, normalized_
 from .controller import RecorderController
 from .device_manager import DeviceProbeResult
 from .markers import MarkerType
+
+LOGGER = logging.getLogger(__name__)
 
 try:
     from PySide6.QtCore import QDate, QThread, QTimer, Qt, Signal
@@ -78,6 +81,15 @@ class AudioImportThread(QThread):
         self.process_audio = process_audio
 
     def run(self) -> None:
+        LOGGER.info(
+            "GUI audio import started | source=%s | course=%s/%s | sequence=%s | date=%s | process_audio=%s",
+            self.source_path,
+            self.course_code,
+            self.term,
+            self.lecture_sequence,
+            self.lecture_date.isoformat(),
+            self.process_audio,
+        )
         try:
             result = self.importer.import_audio(
                 source_path=self.source_path,
@@ -87,8 +99,15 @@ class AudioImportThread(QThread):
                 lecture_date=self.lecture_date,
                 process_audio=self.process_audio,
             )
+            LOGGER.info(
+                "GUI audio import completed | lecture_id=%s | format=%s | processing_error=%s",
+                result.lecture.lecture_id,
+                result.source_format,
+                bool(result.processing_error),
+            )
             self.succeeded.emit(result)
         except Exception as exc:  # pragma: no cover - hardware/UI path
+            LOGGER.exception("GUI audio import failed | source=%s", self.source_path)
             self.failed.emit(str(exc))
 
 
@@ -102,10 +121,19 @@ class AudioProcessingThread(QThread):
         self.lecture_id = lecture_id
 
     def run(self) -> None:
+        LOGGER.info("GUI Stage 3 processing started | lecture_id=%s", self.lecture_id)
         try:
             result = self.processor.process(lecture_id=self.lecture_id)
+            LOGGER.info(
+                "GUI Stage 3 processing completed | lecture_id=%s | quality=%s | speech_ratio=%.6f | chunks=%s",
+                self.lecture_id,
+                result.quality.status,
+                result.vad.speech_ratio,
+                len(result.chunks.chunks),
+            )
             self.succeeded.emit(result)
         except Exception as exc:  # pragma: no cover - exercised in hardware/UI path
+            LOGGER.exception("GUI Stage 3 processing failed | lecture_id=%s", self.lecture_id)
             self.failed.emit(str(exc))
 
 
@@ -129,14 +157,32 @@ class ResourcePreparationThread(QThread):
         self.paths = paths
 
     def run(self) -> None:
+        LOGGER.info(
+            "GUI resource preparation started | course=%s/%s | file_count=%s",
+            self.course_code,
+            self.term,
+            len(self.paths),
+        )
         try:
             prepared = self.service.prepare_files(
                 course_code=self.course_code,
                 term=self.term,
                 paths=self.paths,
             )
+            LOGGER.info(
+                "GUI resource preparation completed | course=%s/%s | prepared_count=%s",
+                self.course_code,
+                self.term,
+                len(prepared),
+            )
             self.succeeded.emit(prepared)
         except Exception as exc:  # pragma: no cover - GUI / filesystem path
+            LOGGER.exception(
+                "GUI resource preparation failed | course=%s/%s | file_count=%s",
+                self.course_code,
+                self.term,
+                len(self.paths),
+            )
             self.failed.emit(str(exc))
 
 
@@ -153,6 +199,7 @@ class ExistingLectureResourceDialog(QDialog):
         super().__init__(parent)
         self.service = service
         self.lecture_id = lecture_id
+        LOGGER.info("GUI existing-lecture resource editor opened | lecture_id=%s", lecture_id)
         self.setWindowTitle(f"Lecture Resources — {lecture_id}")
         self.setMinimumWidth(680)
         layout = QVBoxLayout(self)
@@ -204,8 +251,14 @@ class ExistingLectureResourceDialog(QDialog):
             return
         try:
             self.service.prepare_and_bind(lecture_id=self.lecture_id, paths=paths)
+            LOGGER.info(
+                "GUI resources bound to existing lecture | lecture_id=%s | file_count=%s",
+                self.lecture_id,
+                len(paths),
+            )
             self._reload()
         except Exception as exc:
+            LOGGER.exception("GUI resource binding failed | lecture_id=%s", self.lecture_id)
             QMessageBox.critical(self, "Could not bind resources", str(exc))
 
     def _remove(self) -> None:
@@ -217,8 +270,14 @@ class ExistingLectureResourceDialog(QDialog):
                 resource_pk = item.data(Qt.ItemDataRole.UserRole)
                 if resource_pk:
                     self.service.unbind(lecture_id=self.lecture_id, resource_pk=str(resource_pk))
+            LOGGER.info(
+                "GUI resource bindings removed | lecture_id=%s | binding_count=%s",
+                self.lecture_id,
+                len(selected),
+            )
             self._reload()
         except Exception as exc:
+            LOGGER.exception("GUI resource unbind failed | lecture_id=%s", self.lecture_id)
             QMessageBox.critical(self, "Could not remove resource binding", str(exc))
 
     def _clear_all(self) -> None:
@@ -237,8 +296,10 @@ class ExistingLectureResourceDialog(QDialog):
             return
         try:
             self.service.unbind_all(lecture_id=self.lecture_id)
+            LOGGER.info("GUI all resource bindings removed | lecture_id=%s", self.lecture_id)
             self._reload()
         except Exception as exc:
+            LOGGER.exception("GUI clear resource bindings failed | lecture_id=%s", self.lecture_id)
             QMessageBox.critical(self, "Could not clear resource bindings", str(exc))
 
 
@@ -274,6 +335,13 @@ class RecorderWindow(QMainWindow):
         self._prepared_resources: dict[str, PreparedLectureResource] = {}
         self._resource_errors: dict[str, str] = {}
 
+        LOGGER.info(
+            "Recorder GUI window initialized | course_count=%s | audio_processor=%s | audio_importer=%s | resource_binding=%s",
+            len(courses),
+            audio_processor is not None,
+            audio_importer is not None,
+            resource_binding_service is not None,
+        )
         self.setWindowTitle("LectureVault Recorder")
         self.setMinimumWidth(680)
 
@@ -640,6 +708,7 @@ class RecorderWindow(QMainWindow):
         if not ok or not lecture_id.strip():
             return
         lecture_id = lecture_id.strip()
+        LOGGER.info("GUI manage existing lecture requested | lecture_id=%s", lecture_id)
         try:
             # Validate before opening the editor.
             self.resource_binding_service.list_bound(lecture_id)
@@ -650,6 +719,7 @@ class RecorderWindow(QMainWindow):
             )
             dialog.exec()
         except Exception as exc:
+            LOGGER.exception("GUI existing-lecture resource editor failed | lecture_id=%s", lecture_id)
             QMessageBox.critical(self, "Could not open lecture resources", str(exc))
 
     def _current_prepared_resources(self) -> tuple[PreparedLectureResource, ...]:
@@ -807,7 +877,14 @@ class RecorderWindow(QMainWindow):
                 f"PRIMARY resources={bound_count}."
             )
             self.statusBar().showMessage("Recording")
+            LOGGER.info(
+                "GUI recording started | lecture_id=%s | device_id=%s | primary_resources=%s",
+                session.lecture_id,
+                session.device.device_id,
+                bound_count,
+            )
         except Exception as exc:
+            LOGGER.exception("GUI recording start failed")
             QMessageBox.critical(self, "Recording could not start", str(exc))
             self.statusBar().showMessage("Recording start failed")
 
@@ -820,7 +897,9 @@ class RecorderWindow(QMainWindow):
                 f"Paused at {_format_duration(self.controller.position_sec)}"
             )
             self.statusBar().showMessage("Paused")
+            LOGGER.info("GUI recording paused | position_sec=%.3f", self.controller.position_sec)
         except Exception as exc:
+            LOGGER.exception("GUI recording pause failed")
             QMessageBox.critical(self, "Pause failed", str(exc))
 
     def resume_recording(self) -> None:
@@ -832,7 +911,9 @@ class RecorderWindow(QMainWindow):
                 f"Resumed at {_format_duration(self.controller.position_sec)}"
             )
             self.statusBar().showMessage("Recording")
+            LOGGER.info("GUI recording resumed | position_sec=%.3f", self.controller.position_sec)
         except Exception as exc:
+            LOGGER.exception("GUI recording resume failed")
             QMessageBox.critical(self, "Resume failed", str(exc))
 
     def add_marker(self, marker_type: MarkerType) -> None:
@@ -842,7 +923,13 @@ class RecorderWindow(QMainWindow):
                 f"{marker.marker_type} marker saved at {_format_duration(marker.timestamp_sec)} "
                 f"({marker.timestamp_sec:.3f}s)."
             )
+            LOGGER.info(
+                "GUI marker saved | type=%s | timestamp_sec=%.3f",
+                marker.marker_type,
+                marker.timestamp_sec,
+            )
         except Exception as exc:
+            LOGGER.exception("GUI marker save failed | type=%s", marker_type.value)
             QMessageBox.critical(self, "Marker failed", str(exc))
 
     def stop_recording(self) -> None:
@@ -857,10 +944,17 @@ class RecorderWindow(QMainWindow):
                 f"{finalized.result.duration_sec:.2f}s · {finalized.recording.master_audio_path}"
             )
             self.statusBar().showMessage("Recording safely finalized")
+            LOGGER.info(
+                "GUI recording finalized | lecture_id=%s | duration_sec=%.3f | path=%s",
+                finalized.lecture.lecture_id,
+                finalized.result.duration_sec,
+                finalized.recording.master_audio_path,
+            )
             self._refresh_sequence()
             if self.auto_process_checkbox.isChecked() and self.audio_processor is not None:
                 self._start_audio_processing(finalized.lecture.lecture_id)
         except Exception as exc:
+            LOGGER.exception("GUI recording finalize failed")
             QMessageBox.critical(self, "Stop/finalize failed", str(exc))
             self.statusBar().showMessage("Finalize failed; inspect logs before retrying")
 
@@ -917,6 +1011,7 @@ class RecorderWindow(QMainWindow):
         self.statusBar().showMessage("Stage 3 audio processing complete")
 
     def _audio_processing_failed(self, message: str) -> None:
+        LOGGER.error("GUI Stage 3 processing reported failure | error=%s", message)
         self.last_event_label.setText("Audio processing failed; recording remains preserved.")
         self.statusBar().showMessage("Stage 3 audio processing failed")
         QMessageBox.critical(
@@ -945,7 +1040,9 @@ class RecorderWindow(QMainWindow):
             "Audio files (*.wav *.m4a *.mp3 *.aac *.flac *.mp4);;All files (*)",
         )
         if not source_path:
+            LOGGER.info("GUI audio import cancelled by user")
             return
+        LOGGER.info("GUI audio import selected | source=%s", source_path)
         try:
             course_code, term = self._selected_course()
             qdate = self.date_edit.date()
@@ -969,6 +1066,7 @@ class RecorderWindow(QMainWindow):
             self._import_thread = thread
             thread.start()
         except Exception as exc:
+            LOGGER.exception("GUI audio import could not start | source=%s", source_path)
             self._set_processing_controls(False)
             QMessageBox.critical(self, "Import could not start", str(exc))
 
@@ -996,9 +1094,17 @@ class RecorderWindow(QMainWindow):
         self.statusBar().showMessage(
             "External audio import complete" if not result.processing_error else "Import complete; Stage 3 processing needs attention"
         )
+        LOGGER.info(
+            "GUI external audio import visible-complete | lecture_id=%s | format=%s | primary_resources=%s | stage3_error=%s",
+            result.lecture.lecture_id,
+            result.source_format,
+            bound_count,
+            result.processing_error or "",
+        )
         self._refresh_sequence()
 
     def _audio_import_failed(self, message: str) -> None:
+        LOGGER.error("GUI external audio import reported failure | error=%s", message)
         self.last_event_label.setText("External audio import failed; original source was not modified.")
         self.statusBar().showMessage("External audio import failed")
         QMessageBox.critical(self, "Audio import failed", message)
@@ -1041,6 +1147,7 @@ class RecorderWindow(QMainWindow):
             event.ignore()
             return
         if not self.controller.is_active:
+            LOGGER.info("Recorder GUI window closing | active_recording=false")
             event.accept()
             return
 
@@ -1065,6 +1172,7 @@ class RecorderWindow(QMainWindow):
             )
             event.ignore()
             return
+        LOGGER.info("Recorder GUI window closing after safe finalize | active_recording=false")
         event.accept()
 
 
@@ -1074,6 +1182,11 @@ def run_recorder_gui(
     courses: list[CourseConfig],
     repository: LectureVaultRepository,
 ) -> int:
+    LOGGER.info(
+        "Recorder GUI event loop starting | project_root=%s | log_file=%s",
+        app_config.paths.project_root,
+        app_config.paths.logs_dir / app_config.logging.file_name,
+    )
     app = QApplication.instance() or QApplication(sys.argv)
     controller = RecorderController(
         app_config=app_config,
@@ -1099,4 +1212,6 @@ def run_recorder_gui(
         resource_binding_service=resource_binding_service,
     )
     window.show()
-    return int(app.exec())
+    exit_code = int(app.exec())
+    LOGGER.info("Recorder GUI event loop exited | exit_code=%s", exit_code)
+    return exit_code
