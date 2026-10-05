@@ -1065,6 +1065,11 @@ def cmd_resolve_ambiguities(args: argparse.Namespace) -> int:
     print(f"cache_hit={str(report.cache_hit).lower()}")
     print(f"cache_key={report.cache_key}")
     print(f"cache_path={report.cache_path}")
+    print(f"batch_count={report.batch_count}")
+    print(f"provider_call_count={report.provider_call_count}")
+    print(f"batch_cache_hit_count={report.batch_cache_hit_count}")
+    if report.request_ids:
+        print(f"request_ids={json.dumps(list(report.request_ids), ensure_ascii=False)}")
     if report.request_id:
         print(f"request_id={report.request_id}")
     if report.input_tokens is not None:

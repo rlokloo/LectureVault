@@ -178,7 +178,7 @@ ambiguity_detection:
   code_identifier_auto_candidate_margin: 0.12
 
 ambiguity_resolution:
-  resolver_version: stage77-resolver-v2
+  resolver_version: stage77-resolver-v3-batched
   policy_version: stage77-code-aware-v2
   prompt_version: stage77-semantic-resolution-v2
   provider: openai
@@ -190,6 +190,8 @@ ambiguity_resolution:
   context_window_segments: 1
   evidence_per_candidate: 4
   evidence_excerpt_chars: 360
+  max_ambiguities_per_request: 8
+  validation_retries: 1
   cache_enabled: true
   auto_confidence_threshold: 0.985
   auto_detection_score_threshold: 0.95

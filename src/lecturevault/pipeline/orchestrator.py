@@ -114,11 +114,13 @@ class DefaultPipelineExecutor:
 
     @staticmethod
     def _ambiguity_provider_call_count(report: Any) -> int:
-        # No semantic request exists when there are no current ambiguities.
-        # AmbiguityResolutionReport.cache_hit is false in that branch because no
-        # cache lookup is attempted, so cache_hit alone would over-count by one.
+        # Stage 7.3 may issue multiple bounded semantic batches and may retry only
+        # a batch that fails strict validation. Prefer the exact audited count
+        # when available; retain the legacy fallback for older report fixtures.
         if int(report.ambiguity_count) == 0:
             return 0
+        if hasattr(report, "provider_call_count"):
+            return int(report.provider_call_count)
         return 0 if report.cache_hit else 1
 
     @staticmethod

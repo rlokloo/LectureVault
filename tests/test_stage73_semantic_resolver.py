@@ -538,3 +538,200 @@ def test_stage73_zero_ambiguities_is_noop_without_api_call(tmp_path: Path):
     assert report.ambiguity_count == 0
     assert report.estimated_cost_usd == 0.0
     assert responses.calls == 0
+
+
+class _BatchedResponses:
+    def __init__(self, *, omit_once_batch_first_pk: str | None = None):
+        self.omit_once_batch_first_pk = omit_once_batch_first_pk
+        self.calls: list[tuple[str, ...]] = []
+        self.attempts: dict[tuple[str, ...], int] = {}
+
+    def create(self, **kwargs):
+        input_text = kwargs["input"][0]["content"][0]["text"]
+        payload = json.loads(input_text.split("INPUT_JSON:\n", 1)[1])
+        ids = tuple(str(row["ambiguity_pk"]) for row in payload["ambiguities"])
+        self.calls.append(ids)
+        self.attempts[ids] = self.attempts.get(ids, 0) + 1
+        decisions = []
+        for row in payload["ambiguities"]:
+            decisions.append({
+                "ambiguity_pk": row["ambiguity_pk"],
+                "judgment": "NO_SAFE_RESOLUTION",
+                "selected_candidate_pk": None,
+                "current_lecture_support": "NONE",
+                "confidence": 0.9,
+                "unverified_suggestion": None,
+                "reason": "No safe correction.",
+            })
+        if (
+            ids
+            and ids[0] == self.omit_once_batch_first_pk
+            and self.attempts[ids] == 1
+        ):
+            decisions = decisions[:-1]
+        call_no = len(self.calls)
+        return SimpleNamespace(
+            output_text=json.dumps({"decisions": decisions}),
+            usage={"input_tokens": 100, "output_tokens": 10},
+            id=f"req-batch-{call_no}",
+        )
+
+
+def _minimal_semantic_payload(count: int) -> dict:
+    return {
+        "lecture_id": "TSDA-2026F-20260915-L02",
+        "detector_version": "stage77-detector-v4",
+        "generator_version_prefix": "stage77-candidates-v4",
+        "ambiguities": [
+            {
+                "ambiguity_pk": f"ambiguity_{idx:02d}",
+                "candidates": [{"candidate_pk": f"candidate_{idx:02d}"}],
+            }
+            for idx in range(count)
+        ],
+    }
+
+
+def test_stage73_batched_resolver_retries_only_incomplete_batch_and_reuses_batch_cache(tmp_path: Path):
+    responses = _BatchedResponses(omit_once_batch_first_pk="ambiguity_03")
+    config = AmbiguityResolutionConfig(
+        max_ambiguities_per_request=3,
+        validation_retries=1,
+    )
+    backend = OpenAIAmbiguityResolver(
+        config=config,
+        cache_dir=tmp_path / "stage73_batched_cache",
+        client=SimpleNamespace(responses=responses),
+    )
+    payload = _minimal_semantic_payload(7)
+
+    first = backend.resolve(
+        lecture_id="TSDA-2026F-20260915-L02",
+        payload=payload,
+    )
+    assert len(first.decisions) == 7
+    assert first.batch_count == 3
+    assert first.provider_call_count == 4  # 3 batches + one strict-validation retry.
+    assert first.batch_cache_hit_count == 0
+    assert first.cache_hit is False
+    assert first.input_tokens == 400
+    assert first.output_tokens == 40
+    assert len(first.request_ids) == 4
+    assert responses.calls == [
+        ("ambiguity_00", "ambiguity_01", "ambiguity_02"),
+        ("ambiguity_03", "ambiguity_04", "ambiguity_05"),
+        ("ambiguity_03", "ambiguity_04", "ambiguity_05"),
+        ("ambiguity_06",),
+    ]
+    assert first.cache_path.exists()
+
+    second = backend.resolve(
+        lecture_id="TSDA-2026F-20260915-L02",
+        payload=payload,
+    )
+    assert len(responses.calls) == 4  # All three validated batches came from cache.
+    assert len(second.decisions) == 7
+    assert second.batch_count == 3
+    assert second.provider_call_count == 0
+    assert second.batch_cache_hit_count == 3
+    assert second.cache_hit is True
+    assert second.estimated_cost_usd == 0.0
+    assert second.cached_source_estimated_cost_usd is not None
+
+
+def _add_second_stage73_ambiguity(repo, lecture, segment):
+    ambiguity = repo.create_transcript_ambiguity(
+        lecture_pk=lecture.lecture_pk,
+        segment_pk=segment.segment_pk,
+        raw_start_char=0,
+        raw_end_char=4,
+        raw_text=segment.text[:4],
+        ambiguity_type="TECHNICAL_TERM",
+        detection_method="DETERMINISTIC_FUZZY_TECHNICAL_TERM",
+        detector_version="stage77-detector-v4",
+        detection_score=0.95,
+    )
+    candidate = repo.create_ambiguity_candidate(
+        ambiguity_pk=ambiguity.ambiguity_pk,
+        candidate_text="Time Series Regression",
+        candidate_source="PRIMARY_RESOURCE",
+        generator_version="stage77-candidates-v4:fixture",
+        rank=1,
+        lexical_score=0.85,
+        context_score=0.0,
+        final_score=0.95,
+        eligible_for_auto_resolution=True,
+    )
+    return ambiguity, candidate
+
+
+class _FailSecondBatchResponses:
+    def __init__(self, second_ambiguity_pk: str):
+        self.second_ambiguity_pk = second_ambiguity_pk
+        self.allow_second = False
+        self.calls: list[str] = []
+
+    def create(self, **kwargs):
+        input_text = kwargs["input"][0]["content"][0]["text"]
+        payload = json.loads(input_text.split("INPUT_JSON:\n", 1)[1])
+        row = payload["ambiguities"][0]
+        ambiguity_pk = str(row["ambiguity_pk"])
+        self.calls.append(ambiguity_pk)
+        decisions = []
+        if ambiguity_pk != self.second_ambiguity_pk or self.allow_second:
+            decisions = [{
+                "ambiguity_pk": ambiguity_pk,
+                "judgment": "SUPPORTED_CORRECTION",
+                "selected_candidate_pk": row["candidates"][0]["candidate_pk"],
+                "current_lecture_support": "STRONG",
+                "confidence": 0.995,
+                "unverified_suggestion": None,
+                "reason": "Supported by the supplied evidence.",
+            }]
+        return SimpleNamespace(
+            output_text=json.dumps({"decisions": decisions}),
+            usage={"input_tokens": 100, "output_tokens": 10},
+            id=f"req-partial-{len(self.calls)}",
+        )
+
+
+def test_stage73_failed_later_batch_persists_no_resolution_and_reuses_prior_batch_cache(tmp_path: Path):
+    repo, _, lecture, target_segment, first_ambiguity, _, _ = _setup_case(tmp_path)
+    second_ambiguity, _ = _add_second_stage73_ambiguity(repo, lecture, target_segment)
+    ordered = [
+        item for item in repo.list_transcript_ambiguities(lecture.lecture_pk)
+        if item.detector_version == "stage77-detector-v4"
+    ]
+    assert len(ordered) == 2
+    first_batch_pk = ordered[0].ambiguity_pk
+    failed_batch_pk = ordered[1].ambiguity_pk
+    responses = _FailSecondBatchResponses(failed_batch_pk)
+    config = AmbiguityResolutionConfig(
+        max_ambiguities_per_request=1,
+        validation_retries=0,
+    )
+    processor = _processor(tmp_path, repo, responses, resolution_config=config)
+
+    with pytest.raises(AmbiguityResolutionError, match="batch 2/2 failed strict validation"):
+        processor.resolve(lecture_id=lecture.lecture_id)
+
+    # A validated first batch may be cached, but no DB resolution is persisted
+    # until every batch has passed strict validation and the full set is merged.
+    assert repo.get_current_ambiguity_resolution(first_ambiguity.ambiguity_pk) is None
+    assert repo.get_current_ambiguity_resolution(second_ambiguity.ambiguity_pk) is None
+    assert responses.calls == [first_batch_pk, failed_batch_pk]
+
+    responses.allow_second = True
+    report = processor.resolve(lecture_id=lecture.lecture_id)
+    # First batch reuses its validated cache; only the failed second batch calls the provider.
+    assert responses.calls == [
+        first_batch_pk,
+        failed_batch_pk,
+        failed_batch_pk,
+    ]
+    assert report.batch_count == 2
+    assert report.batch_cache_hit_count == 1
+    assert report.provider_call_count == 1
+    assert len(report.decisions) == 2
+    assert repo.get_current_ambiguity_resolution(first_ambiguity.ambiguity_pk) is not None
+    assert repo.get_current_ambiguity_resolution(second_ambiguity.ambiguity_pk) is not None

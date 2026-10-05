@@ -98,6 +98,8 @@ class SemanticRoutingConfig:
     transcript_max_chars: int = 60_000
     evidence_per_candidate: int = 3
     evidence_excerpt_chars: int = 360
+    max_ambiguities_per_request: int = 8
+    validation_retries: int = 1
     cache_enabled: bool = True
     input_price_per_million_usd: float = 0.20
     output_price_per_million_usd: float = 1.20
@@ -133,7 +135,7 @@ class AmbiguityDetectionConfig:
 
 @dataclass(frozen=True)
 class AmbiguityResolutionConfig:
-    resolver_version: str = "stage77-resolver-v2"
+    resolver_version: str = "stage77-resolver-v3-batched"
     policy_version: str = "stage77-code-aware-v2"
     prompt_version: str = "stage77-semantic-resolution-v2"
     provider: str = "openai"
@@ -145,6 +147,8 @@ class AmbiguityResolutionConfig:
     context_window_segments: int = 1
     evidence_per_candidate: int = 4
     evidence_excerpt_chars: int = 360
+    max_ambiguities_per_request: int = 8
+    validation_retries: int = 1
     cache_enabled: bool = True
     auto_confidence_threshold: float = 0.985
     auto_detection_score_threshold: float = 0.95
@@ -486,7 +490,7 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             code_identifier_auto_candidate_margin=float(ambiguity_raw.get("code_identifier_auto_candidate_margin", 0.12)),
         ),
         ambiguity_resolution=AmbiguityResolutionConfig(
-            resolver_version=str(resolution_raw.get("resolver_version", "stage77-resolver-v2")),
+            resolver_version=str(resolution_raw.get("resolver_version", "stage77-resolver-v3-batched")),
             policy_version=str(resolution_raw.get("policy_version", "stage77-code-aware-v2")),
             prompt_version=str(resolution_raw.get("prompt_version", "stage77-semantic-resolution-v2")),
             provider=str(resolution_raw.get("provider", "openai")),
@@ -498,6 +502,8 @@ def load_app_config(path: str | Path = "config/app.yaml") -> AppConfig:
             context_window_segments=max(0, int(resolution_raw.get("context_window_segments", 1))),
             evidence_per_candidate=max(1, int(resolution_raw.get("evidence_per_candidate", 4))),
             evidence_excerpt_chars=max(80, int(resolution_raw.get("evidence_excerpt_chars", 360))),
+            max_ambiguities_per_request=max(1, int(resolution_raw.get("max_ambiguities_per_request", 8))),
+            validation_retries=max(0, int(resolution_raw.get("validation_retries", 1))),
             cache_enabled=bool(resolution_raw.get("cache_enabled", True)),
             auto_confidence_threshold=float(resolution_raw.get("auto_confidence_threshold", 0.985)),
             auto_detection_score_threshold=float(resolution_raw.get("auto_detection_score_threshold", 0.95)),

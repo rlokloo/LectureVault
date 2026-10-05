@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -19,7 +20,9 @@ from lecturevault.db.models import (
 from lecturevault.db.repository import LectureVaultRepository
 
 
-RESOLUTION_SCHEMA_VERSION = "stage77-resolution-cache-v2"
+RESOLUTION_SCHEMA_VERSION = "stage77-resolution-cache-v3-batched"
+
+LOGGER = logging.getLogger(__name__)
 
 _RESOLUTION_SCHEMA = {
     "type": "object",
@@ -135,6 +138,10 @@ class SemanticResolutionResult:
     output_tokens: int | None
     estimated_cost_usd: float | None
     cached_source_estimated_cost_usd: float | None = None
+    batch_count: int = 1
+    provider_call_count: int = 0
+    batch_cache_hit_count: int = 0
+    request_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -178,6 +185,10 @@ class AmbiguityResolutionReport:
     output_tokens: int | None
     estimated_cost_usd: float | None
     cached_source_estimated_cost_usd: float | None
+    batch_count: int
+    provider_call_count: int
+    batch_cache_hit_count: int
+    request_ids: tuple[str, ...]
     decisions: tuple[ResolutionDecisionRecord, ...]
 
     def to_dict(self) -> dict[str, Any]:
@@ -241,8 +252,13 @@ class OpenAIAmbiguityResolver:
 
     def _cache_key(self, payload: dict[str, Any]) -> str:
         material = {
+            "cache_schema_version": RESOLUTION_SCHEMA_VERSION,
+            "resolver_version": self.config.resolver_version,
+            "policy_version": self.config.policy_version,
+            "prompt_version": self.config.prompt_version,
             "model": self.config.model,
             "reasoning_effort": self.config.reasoning_effort,
+            "max_ambiguities_per_request": self.config.max_ambiguities_per_request,
             "request": payload,
         }
         raw = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -321,10 +337,16 @@ class OpenAIAmbiguityResolver:
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("schema_version") != RESOLUTION_SCHEMA_VERSION:
+                return None
             if data.get("cache_key") != cache_key:
                 return None
             decisions = self._validate_decisions(data.get("response", {}), expected=expected)
             usage = data.get("usage", {})
+            request_ids = tuple(str(item) for item in data.get("request_ids", []) if item)
+            request_id = data.get("request_id")
+            if not request_ids and request_id:
+                request_ids = (str(request_id),)
             return SemanticResolutionResult(
                 decisions=decisions,
                 model=str(data.get("model", self.config.model)),
@@ -333,13 +355,17 @@ class OpenAIAmbiguityResolver:
                 cache_key=cache_key,
                 cache_path=path,
                 cache_hit=True,
-                request_id=data.get("request_id"),
+                request_id=str(request_id) if request_id else None,
                 input_tokens=usage.get("input_tokens"),
                 output_tokens=usage.get("output_tokens"),
                 estimated_cost_usd=0.0,
                 cached_source_estimated_cost_usd=data.get("estimated_cost_usd"),
+                batch_count=1,
+                provider_call_count=0,
+                batch_cache_hit_count=1,
+                request_ids=(),
             )
-        except (OSError, ValueError, AmbiguityResolutionError):
+        except (OSError, ValueError, TypeError, AmbiguityResolutionError):
             return None
 
     def _write_cache(
@@ -350,6 +376,8 @@ class OpenAIAmbiguityResolver:
         payload: dict[str, Any],
         decisions: tuple[SemanticResolutionDecision, ...],
         request_id: str | None,
+        request_ids: tuple[str, ...],
+        provider_call_count: int,
         input_tokens: int | None,
         output_tokens: int | None,
         estimated_cost_usd: float | None,
@@ -362,44 +390,46 @@ class OpenAIAmbiguityResolver:
             "cache_key": cache_key,
             "policy_version": self.config.policy_version,
             "prompt_version": self.config.prompt_version,
+            "resolver_version": self.config.resolver_version,
             "model": self.config.model,
             "request_fingerprint": {
                 "lecture_id": payload.get("lecture_id"),
                 "detector_version": payload.get("detector_version"),
                 "generator_version_prefix": payload.get("generator_version_prefix"),
                 "ambiguity_count": len(payload.get("ambiguities", [])),
+                "batching": payload.get("batching"),
             },
             "response": {"decisions": [asdict(item) for item in decisions]},
             "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
             "estimated_cost_usd": estimated_cost_usd,
+            "provider_call_count": provider_call_count,
             "request_id": request_id,
+            "request_ids": list(request_ids),
         }
         temp = path.with_suffix(path.suffix + ".tmp")
         temp.write_text(json.dumps(body, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temp.replace(path)
 
-    def resolve(
+    @staticmethod
+    def _sum_optional(values: Iterable[int | float | None]) -> int | float | None:
+        material = [value for value in values if value is not None]
+        if not material:
+            return None
+        return sum(material)
+
+    def _request_once(
         self,
         *,
-        lecture_id: str,
         payload: dict[str, Any],
-        force: bool = False,
-    ) -> SemanticResolutionResult:
-        expected = {
-            str(row["ambiguity_pk"]): {
-                str(candidate["candidate_pk"]) for candidate in row.get("candidates", [])
-            }
-            for row in payload.get("ambiguities", [])
-        }
-        if not expected:
-            raise AmbiguityResolutionError("Semantic resolution requires at least one ambiguity")
-        cache_key = self._cache_key(payload)
-        cache_path = self._cache_path(lecture_id, cache_key)
-        if not force:
-            cached = self._read_cache(path=cache_path, cache_key=cache_key, expected=expected)
-            if cached is not None:
-                return cached
-
+        expected: dict[str, set[str]],
+    ) -> tuple[
+        tuple[SemanticResolutionDecision, ...] | None,
+        str | None,
+        int | None,
+        int | None,
+        float | None,
+        str | None,
+    ]:
         input_text = "INPUT_JSON:\n" + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         client = self._client_or_create()
         try:
@@ -426,41 +456,281 @@ class OpenAIAmbiguityResolver:
         except Exception as exc:
             raise AmbiguityResolutionError(f"OpenAI ambiguity resolution failed: {exc}") from exc
 
-        raw = getattr(response, "output_text", None)
-        if not isinstance(raw, str) or not raw.strip():
-            raise AmbiguityResolutionError("OpenAI ambiguity resolution returned no output_text")
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise AmbiguityResolutionError("OpenAI ambiguity resolution returned invalid JSON") from exc
-        decisions = self._validate_decisions(parsed, expected=expected)
         input_tokens, output_tokens = self._usage(response)
         estimated_cost = self._estimate_cost(input_tokens, output_tokens)
         request_id = getattr(response, "_request_id", None) or getattr(response, "id", None)
         request_id = str(request_id) if request_id else None
-        self._write_cache(
-            path=cache_path,
-            cache_key=cache_key,
-            payload=payload,
-            decisions=decisions,
-            request_id=request_id,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            estimated_cost_usd=estimated_cost,
+        raw = getattr(response, "output_text", None)
+        if not isinstance(raw, str) or not raw.strip():
+            return None, request_id, input_tokens, output_tokens, estimated_cost, (
+                "OpenAI ambiguity resolution returned no output_text"
+            )
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None, request_id, input_tokens, output_tokens, estimated_cost, (
+                "OpenAI ambiguity resolution returned invalid JSON"
+            )
+        try:
+            decisions = self._validate_decisions(parsed, expected=expected)
+        except AmbiguityResolutionError as exc:
+            return None, request_id, input_tokens, output_tokens, estimated_cost, str(exc)
+        return decisions, request_id, input_tokens, output_tokens, estimated_cost, None
+
+    def _resolve_batch(
+        self,
+        *,
+        lecture_id: str,
+        payload: dict[str, Any],
+        expected: dict[str, set[str]],
+        batch_index: int,
+        batch_count: int,
+        force: bool,
+    ) -> SemanticResolutionResult:
+        cache_key = self._cache_key(payload)
+        cache_path = self._cache_path(lecture_id, cache_key)
+        if not force:
+            cached = self._read_cache(path=cache_path, cache_key=cache_key, expected=expected)
+            if cached is not None:
+                LOGGER.info(
+                    "Stage 7.3 ambiguity batch cache hit | lecture_id=%s | batch=%d/%d | ambiguities=%d",
+                    lecture_id,
+                    batch_index,
+                    batch_count,
+                    len(expected),
+                )
+                return cached
+
+        max_attempts = 1 + int(self.config.validation_retries)
+        request_ids: list[str] = []
+        input_tokens_seen: list[int | None] = []
+        output_tokens_seen: list[int | None] = []
+        costs_seen: list[float | None] = []
+        last_error = "unknown validation failure"
+        for attempt in range(1, max_attempts + 1):
+            LOGGER.info(
+                "Stage 7.3 ambiguity batch request | lecture_id=%s | batch=%d/%d | attempt=%d/%d | ambiguities=%d",
+                lecture_id,
+                batch_index,
+                batch_count,
+                attempt,
+                max_attempts,
+                len(expected),
+            )
+            decisions, request_id, input_tokens, output_tokens, cost, validation_error = self._request_once(
+                payload=payload,
+                expected=expected,
+            )
+            if request_id:
+                request_ids.append(request_id)
+            input_tokens_seen.append(input_tokens)
+            output_tokens_seen.append(output_tokens)
+            costs_seen.append(cost)
+            if decisions is not None:
+                total_input = self._sum_optional(input_tokens_seen)
+                total_output = self._sum_optional(output_tokens_seen)
+                total_cost = self._sum_optional(costs_seen)
+                total_input = int(total_input) if total_input is not None else None
+                total_output = int(total_output) if total_output is not None else None
+                total_cost = float(total_cost) if total_cost is not None else None
+                final_request_id = request_ids[-1] if request_ids else None
+                request_ids_tuple = tuple(request_ids)
+                self._write_cache(
+                    path=cache_path,
+                    cache_key=cache_key,
+                    payload=payload,
+                    decisions=decisions,
+                    request_id=final_request_id,
+                    request_ids=request_ids_tuple,
+                    provider_call_count=attempt,
+                    input_tokens=total_input,
+                    output_tokens=total_output,
+                    estimated_cost_usd=total_cost,
+                )
+                LOGGER.info(
+                    "Stage 7.3 ambiguity batch completed | lecture_id=%s | batch=%d/%d | attempts=%d | ambiguities=%d",
+                    lecture_id,
+                    batch_index,
+                    batch_count,
+                    attempt,
+                    len(expected),
+                )
+                return SemanticResolutionResult(
+                    decisions=decisions,
+                    model=self.config.model,
+                    policy_version=self.config.policy_version,
+                    prompt_version=self.config.prompt_version,
+                    cache_key=cache_key,
+                    cache_path=cache_path,
+                    cache_hit=False,
+                    request_id=final_request_id,
+                    input_tokens=total_input,
+                    output_tokens=total_output,
+                    estimated_cost_usd=total_cost,
+                    cached_source_estimated_cost_usd=None,
+                    batch_count=1,
+                    provider_call_count=attempt,
+                    batch_cache_hit_count=0,
+                    request_ids=request_ids_tuple,
+                )
+            last_error = validation_error or "unknown validation failure"
+            if attempt < max_attempts:
+                LOGGER.warning(
+                    "Stage 7.3 ambiguity batch validation failed; retrying batch only | lecture_id=%s | batch=%d/%d | attempt=%d/%d | error=%s",
+                    lecture_id,
+                    batch_index,
+                    batch_count,
+                    attempt,
+                    max_attempts,
+                    last_error,
+                )
+
+        raise AmbiguityResolutionError(
+            f"Resolver batch {batch_index}/{batch_count} failed strict validation after {max_attempts} attempt(s): {last_error}"
+        )
+
+    def _write_batch_manifest(
+        self,
+        *,
+        path: Path,
+        aggregate_cache_key: str,
+        lecture_id: str,
+        batch_results: list[SemanticResolutionResult],
+        ambiguity_count: int,
+    ) -> None:
+        if not self.config.cache_enabled:
+            return
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        body = {
+            "schema_version": RESOLUTION_SCHEMA_VERSION,
+            "kind": "BATCH_MANIFEST",
+            "aggregate_cache_key": aggregate_cache_key,
+            "lecture_id": lecture_id,
+            "ambiguity_count": ambiguity_count,
+            "batch_size": self.config.max_ambiguities_per_request,
+            "batch_count": len(batch_results),
+            "provider_call_count": sum(item.provider_call_count for item in batch_results),
+            "batch_cache_hit_count": sum(item.cache_hit for item in batch_results),
+            "batch_cache_keys": [item.cache_key for item in batch_results],
+            "batch_cache_paths": [str(item.cache_path) for item in batch_results],
+            "request_ids": [rid for item in batch_results for rid in item.request_ids],
+        }
+        temp = path.with_suffix(path.suffix + ".tmp")
+        temp.write_text(json.dumps(body, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temp.replace(path)
+
+    def resolve(
+        self,
+        *,
+        lecture_id: str,
+        payload: dict[str, Any],
+        force: bool = False,
+    ) -> SemanticResolutionResult:
+        ambiguity_rows = list(payload.get("ambiguities", []))
+        expected = {
+            str(row["ambiguity_pk"]): {
+                str(candidate["candidate_pk"]) for candidate in row.get("candidates", [])
+            }
+            for row in ambiguity_rows
+        }
+        if not expected:
+            raise AmbiguityResolutionError("Semantic resolution requires at least one ambiguity")
+
+        batch_size = max(1, int(self.config.max_ambiguities_per_request))
+        batches = [
+            ambiguity_rows[offset:offset + batch_size]
+            for offset in range(0, len(ambiguity_rows), batch_size)
+        ]
+        batch_count = len(batches)
+        aggregate_cache_key = self._cache_key(payload)
+        manifest_path = self.cache_dir / f"{self._slug(lecture_id)}_{aggregate_cache_key[:20]}_manifest.json"
+        results: list[SemanticResolutionResult] = []
+
+        for index, batch_rows in enumerate(batches, start=1):
+            batch_payload = dict(payload)
+            batch_payload["ambiguities"] = batch_rows
+            batch_payload["batching"] = {
+                "batch_index": index,
+                "batch_count": batch_count,
+                "batch_size": batch_size,
+                "full_ambiguity_count": len(ambiguity_rows),
+            }
+            batch_expected = {
+                str(row["ambiguity_pk"]): {
+                    str(candidate["candidate_pk"]) for candidate in row.get("candidates", [])
+                }
+                for row in batch_rows
+            }
+            results.append(self._resolve_batch(
+                lecture_id=lecture_id,
+                payload=batch_payload,
+                expected=batch_expected,
+                batch_index=index,
+                batch_count=batch_count,
+                force=force,
+            ))
+
+        merged_decisions = tuple(
+            decision
+            for result in results
+            for decision in result.decisions
+        )
+        # Final full-set validation is intentionally redundant. It guarantees
+        # that batch partitioning cannot create a missing or duplicate decision
+        # before AmbiguityResolutionProcessor persists any resolution rows.
+        merged_decisions = self._validate_decisions(
+            {"decisions": [asdict(item) for item in merged_decisions]},
+            expected=expected,
+        )
+
+        provider_call_count = sum(item.provider_call_count for item in results)
+        batch_cache_hit_count = sum(1 for item in results if item.cache_hit)
+        request_ids = tuple(rid for item in results for rid in item.request_ids)
+        input_tokens = self._sum_optional(item.input_tokens for item in results)
+        output_tokens = self._sum_optional(item.output_tokens for item in results)
+        estimated_cost = self._sum_optional(item.estimated_cost_usd for item in results)
+        cached_source_cost = self._sum_optional(
+            item.cached_source_estimated_cost_usd for item in results
+        )
+        input_tokens = int(input_tokens) if input_tokens is not None else None
+        output_tokens = int(output_tokens) if output_tokens is not None else None
+        estimated_cost = float(estimated_cost) if estimated_cost is not None else None
+        cached_source_cost = float(cached_source_cost) if cached_source_cost is not None else None
+        cache_hit = batch_cache_hit_count == batch_count
+        final_request_id = request_ids[-1] if request_ids else None
+
+        self._write_batch_manifest(
+            path=manifest_path,
+            aggregate_cache_key=aggregate_cache_key,
+            lecture_id=lecture_id,
+            batch_results=results,
+            ambiguity_count=len(ambiguity_rows),
+        )
+        LOGGER.info(
+            "Stage 7.3 ambiguity resolution batches complete | lecture_id=%s | batches=%d | provider_calls=%d | batch_cache_hits=%d | ambiguities=%d",
+            lecture_id,
+            batch_count,
+            provider_call_count,
+            batch_cache_hit_count,
+            len(ambiguity_rows),
         )
         return SemanticResolutionResult(
-            decisions=decisions,
+            decisions=merged_decisions,
             model=self.config.model,
             policy_version=self.config.policy_version,
             prompt_version=self.config.prompt_version,
-            cache_key=cache_key,
-            cache_path=cache_path,
-            cache_hit=False,
-            request_id=request_id,
+            cache_key=aggregate_cache_key,
+            cache_path=manifest_path,
+            cache_hit=cache_hit,
+            request_id=final_request_id,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             estimated_cost_usd=estimated_cost,
-            cached_source_estimated_cost_usd=None,
+            cached_source_estimated_cost_usd=cached_source_cost,
+            batch_count=batch_count,
+            provider_call_count=provider_call_count,
+            batch_cache_hit_count=batch_cache_hit_count,
+            request_ids=request_ids,
         )
 
 
@@ -502,6 +772,10 @@ class AmbiguityResolutionProcessor:
             raise ValueError("ambiguity_resolution.context_window_segments must be >= 0")
         if self.config.evidence_per_candidate < 1:
             raise ValueError("ambiguity_resolution.evidence_per_candidate must be >= 1")
+        if self.config.max_ambiguities_per_request < 1:
+            raise ValueError("ambiguity_resolution.max_ambiguities_per_request must be >= 1")
+        if self.config.validation_retries < 0:
+            raise ValueError("ambiguity_resolution.validation_retries must be >= 0")
 
     def _current_ambiguities(self, lecture_pk: str) -> list[TranscriptAmbiguity]:
         return [
@@ -837,6 +1111,10 @@ class AmbiguityResolutionProcessor:
                 output_tokens=None,
                 estimated_cost_usd=0.0,
                 cached_source_estimated_cost_usd=None,
+                batch_count=0,
+                provider_call_count=0,
+                batch_cache_hit_count=0,
+                request_ids=(),
                 decisions=(),
             )
         segment_by_pk = {segment.segment_pk: segment for segment in segments}
@@ -987,5 +1265,9 @@ class AmbiguityResolutionProcessor:
             output_tokens=semantic.output_tokens,
             estimated_cost_usd=semantic.estimated_cost_usd,
             cached_source_estimated_cost_usd=semantic.cached_source_estimated_cost_usd,
+            batch_count=semantic.batch_count,
+            provider_call_count=semantic.provider_call_count,
+            batch_cache_hit_count=semantic.batch_cache_hit_count,
+            request_ids=semantic.request_ids,
             decisions=tuple(records),
         )

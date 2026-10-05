@@ -535,3 +535,9 @@ lecturevault purge-lectures \
 ```
 
 After reviewing every `purge_lecture`, row count, contaminated Search Corpus, and file path, repeat the exact command with `--confirm` to execute it. Execution writes a database backup under `data/backups/` and reports the quarantine directory used for moved files.
+
+## Stage 7.3 ambiguity-resolution batching hotfix (0.30.3)
+
+LectureVault 0.30.3 keeps SQLite schema v22 unchanged and hardens Stage 7.3 semantic ambiguity resolution for real lectures with many detected ambiguities. The resolver now partitions one lecture deterministically into bounded batches of at most eight ambiguities, validates every batch against the same closed candidate set, and retries only the batch whose structured response fails strict completeness validation. Successfully validated batches are cached independently, so a later resume reuses prior batches and calls the provider only for batches that did not validate. No ambiguity-resolution rows are persisted until every batch has passed and a final full-set validation confirms that no ambiguity was omitted or duplicated.
+
+Batch progress, cache hits, validation retries, and aggregate provider-call counts are emitted through the normal LectureVault logging pipeline. `ambiguity_resolution.max_ambiguities_per_request` defaults to `8` and `ambiguity_resolution.validation_retries` defaults to `1`. The pipeline audit records the exact semantic provider-call count rather than assuming one call per Stage 7.3 step.
