@@ -10,6 +10,7 @@ from lecturevault.config import GroundedQAConfig
 from lecturevault.db.connection import open_connection
 from lecturevault.db.repository import LectureVaultRepository
 from lecturevault.search.models import SearchHit, SearchResponse
+from lecturevault.search.retrieval import _effective_claim_overrides_for_resolution
 
 from .backend import GroundedQAError
 from .models import GroundedContext, GroundedEvidenceItem, HeldSection
@@ -134,7 +135,7 @@ class GroundedEvidenceSelector:
                 rows = conn.execute(
                     """SELECT r.rationale FROM verification_resolutions r
                        WHERE r.resolution_run_pk=? AND r.section_pk=?
-                         AND r.action='KEEP_HOLD' AND r.approval_state='APPLIED'""",
+                         AND r.action='KEEP_HOLD' AND r.approval_state IN ('APPLIED', 'HUMAN_APPROVED')""",
                     (resolution_run_pk, source_section["section_pk"]),
                 ).fetchall()
                 reasons.extend(f"KEEP_HOLD: {r['rationale']}" for r in rows)
@@ -150,10 +151,21 @@ class GroundedEvidenceSelector:
         seen: set[tuple] = set()
         with open_connection(self.repository.db_path) as conn:
             resolution_cache: dict[str, dict] = {}
+            override_cache: dict[str, dict[str, tuple[str, str]]] = {}
             for hit in response.hits:
                 member = memberships.get(hit.graph_run_pk)
                 if member is None:
                     raise GroundedQAError(f"Search hit escaped corpus graph lineage: {hit.graph_run_pk}")
+                if member.resolution_run_pk not in override_cache:
+                    override_cache[member.resolution_run_pk] = (
+                        _effective_claim_overrides_for_resolution(
+                            self.repository,
+                            member.resolution_run_pk,
+                        )
+                    )
+                effective_overrides = override_cache[
+                    member.resolution_run_pk
+                ]
                 lecture = conn.execute("SELECT lecture_pk FROM lectures WHERE lecture_id=?", (hit.lecture_id,)).fetchone()
                 if lecture is None or lecture["lecture_pk"] != member.lecture_pk:
                     raise GroundedQAError(f"Search hit lecture lineage mismatch: {hit.lecture_id}")
@@ -189,8 +201,18 @@ class GroundedEvidenceSelector:
                 for claim in hit.claims:
                     if not self._claim_supported(conn, member.verification_run_pk, claim.claim_pk):
                         continue
-                    override_pk, replacement = self._override(conn, member.resolution_run_pk, claim.claim_pk)
+                    override_pk, replacement = effective_overrides.get(
+                        claim.claim_pk, (None, None)
+                    )
                     effective = replacement or claim.claim_text
+                    original_row = conn.execute(
+                        "SELECT claim_text FROM atomic_claims WHERE claim_pk=?",
+                        (claim.claim_pk,),
+                    ).fetchone()
+                    if original_row is None:
+                        raise GroundedQAError(
+                            f"Original claim not found: {claim.claim_pk}"
+                        )
                     for ev in claim.evidence:
                         row = conn.execute("SELECT * FROM claim_evidence_spans WHERE evidence_pk=? AND claim_pk=?", (ev.evidence_pk, claim.claim_pk)).fetchone()
                         if row is None or row["evidence_role"] != "CLAIM_SUPPORT":
@@ -210,7 +232,7 @@ class GroundedEvidenceSelector:
                                 concept_id=hit.concept_id, display_name_en=hit.display_name_en,
                                 display_name_ko=hit.display_name_ko, accepted_warning=accepted_warning,
                                 claim_pk=claim.claim_pk, claim_id=claim.claim_id,
-                                original_claim_text=claim.claim_text, effective_claim_text=effective,
+                                original_claim_text=original_row['claim_text'], effective_claim_text=effective,
                                 override_pk=override_pk, evidence_pk=row["evidence_pk"], evidence_role=row["evidence_role"],
                                 source_type=row["source_type"], canonical_pk=row["canonical_pk"],
                                 canonical_text_sha256=row["canonical_text_sha256"], segment_id=row["segment_id"],
@@ -288,7 +310,9 @@ class GroundedEvidenceSelector:
                                     ),
                                 )
                                 continue
-                            override_pk, replacement = self._override(conn, member.resolution_run_pk, rev["claim_pk"])
+                            override_pk, replacement = effective_overrides.get(
+                                rev["claim_pk"], (None, None)
+                            )
                             effective = replacement or exact["claim_text"]
                             key = ("RELATION", hit.graph_run_pk, relation["relation_pk"], rev["relation_evidence_pk"])
                             if key in seen:

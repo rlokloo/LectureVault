@@ -89,6 +89,66 @@ def _concept_score(query: str, names: list[str], aliases: list[str]) -> tuple[fl
     return score, list(dict.fromkeys(matches))
 
 
+def _effective_claim_overrides_for_resolution(
+    repository: LectureVaultRepository,
+    resolution_run_pk: str,
+) -> dict[str, tuple[str, str]]:
+    """Return claim PK -> (winning override PK, effective text)."""
+    resolution = repository.get_verification_resolution_run(
+        resolution_run_pk
+    )
+    if resolution is None or resolution.status != "COMPLETED":
+        raise RuntimeError(
+            f"Invalid corpus resolution: {resolution_run_pk}"
+        )
+
+    ancestors = repository.list_completed_resolution_ancestors(
+        source_note_run_pk=resolution.source_note_run_pk
+    )
+    lineage = [
+        ancestor.resolution_run_pk
+        for ancestor in ancestors
+    ] + [resolution_run_pk]
+
+    effective: dict[str, tuple[str, str]] = {}
+
+    for run_pk in lineage:
+        approved = {
+            item.resolution_pk
+            for item in repository.list_verification_resolutions(run_pk)
+            if item.action == "REVISE_CLAIM_TO_EVIDENCE"
+            and item.approval_state in {"APPLIED", "HUMAN_APPROVED"}
+        }
+
+        for override in repository.list_verification_resolution_overrides(
+            run_pk
+        ):
+            if (
+                override.resolution_pk in approved
+                and override.replacement_text
+            ):
+                effective[override.original_target_pk] = (
+                    override.override_pk,
+                    override.replacement_text,
+                )
+
+    return effective
+
+
+def _effective_claim_text_for_resolution(
+    repository: LectureVaultRepository,
+    resolution_run_pk: str,
+) -> dict[str, str]:
+    """Return the effective claim texts for search scoring."""
+    overrides = _effective_claim_overrides_for_resolution(
+        repository, resolution_run_pk
+    )
+    return {
+        claim_pk: text
+        for claim_pk, (_, text) in overrides.items()
+    }
+
+
 class SearchRetriever:
     def __init__(self, repository: LectureVaultRepository):
         self.repository = repository
@@ -118,6 +178,11 @@ class SearchRetriever:
                 lecture = conn.execute("SELECT * FROM lectures WHERE lecture_pk=?", (member.lecture_pk,)).fetchone()
                 if lecture is None or (lecture_id is not None and lecture["lecture_id"] != lecture_id):
                     continue
+
+                effective_claim_text = _effective_claim_text_for_resolution(
+                    self.repository, member.resolution_run_pk
+                )
+
                 sections = conn.execute(
                     """SELECT * FROM note_concept_sections WHERE note_run_pk=? ORDER BY section_order""",
                     (member.resolved_note_run_pk,),
@@ -176,7 +241,10 @@ class SearchRetriever:
                             (cr["claim_pk"],),
                         ).fetchall())
                         claims.append(SearchClaim(
-                            claim_pk=cr["claim_pk"], claim_id=cr["claim_id"], claim_text=cr["claim_text"],
+                            claim_pk=cr["claim_pk"], claim_id=cr["claim_id"],
+                            claim_text=effective_claim_text.get(
+                                cr["claim_pk"], cr["claim_text"]
+                            ),
                             source_language=cr["source_language"], claim_category=cr["claim_category"], evidence=evidence,
                         ))
 
