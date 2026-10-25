@@ -266,17 +266,42 @@ def validate_relation_payload(payload: dict[str, Any], *, concepts: tuple[GraphC
         if not isinstance(evidence, list) or not evidence:
             raise ConceptGraphError("Every relation requires evidence_claim_ids")
         clean: list[str] = []
-        allowed_sections = {concept_by_alias[source].section_pk, concept_by_alias[target].section_pk}
+        invalid_evidence: list[str] = []
+        allowed_sections = {
+            concept_by_alias[source].section_pk,
+            concept_by_alias[target].section_pk,
+        }
+
         for alias in evidence:
             alias = str(alias).strip()
             claim = claim_by_alias.get(alias)
             if claim is None:
-                raise ConceptGraphError(f"Unknown evidence claim alias={alias}")
+                raise ConceptGraphError(
+                    f"Unknown evidence claim alias={alias}"
+                )
+
             claim_concept = concept_by_alias[claim.concept_alias]
+
             if claim_concept.section_pk not in allowed_sections:
-                raise ConceptGraphError("Relation evidence must belong to source or target concept")
+                invalid_evidence.append(alias)
+                continue
+
             if alias not in clean:
                 clean.append(alias)
+
+        if invalid_evidence:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Rejected ungrounded concept relation: "
+                "source=%s relation=%s target=%s "
+                "invalid_evidence=%s",
+                source,
+                relation,
+                target,
+                invalid_evidence,
+            )
+            continue
         key = (source, relation, target)
         if key in seen:
             raise ConceptGraphError(f"Duplicate relation={key}")

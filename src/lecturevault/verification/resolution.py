@@ -231,7 +231,7 @@ class ResolvedNoteBuilder:
         if rr is None:
             raise VerificationResolutionError(f"Resolution run not found: {resolution_run_pk}")
         resolutions = self.repository.list_verification_resolutions(resolution_run_pk)
-        unresolved = [r for r in resolutions if r.approval_state not in {"APPLIED", "REJECTED"}]
+        unresolved = [r for r in resolutions if r.approval_state not in {"APPLIED", "HUMAN_APPROVED", "REJECTED"}]
         if unresolved:
             raise VerificationResolutionError(
                 f"Resolution run still has {len(unresolved)} unresolved proposals; approve/apply or reject them first"
@@ -240,7 +240,7 @@ class ResolvedNoteBuilder:
         if source is None or source.status != "COMPLETED":
             raise VerificationResolutionError("Source Stage 9 note is missing or incomplete")
         overrides = {o.resolution_pk: o for o in self.repository.list_verification_resolution_overrides(resolution_run_pk)}
-        applied = [r for r in resolutions if r.approval_state == "APPLIED"]
+        applied = [r for r in resolutions if r.approval_state in {"APPLIED", "HUMAN_APPROVED"}]
         identity_payload = {
             "resolution_run_pk": resolution_run_pk,
             "source_note_run_pk": source.note_run_pk,
@@ -433,13 +433,35 @@ class TargetedResolutionReverifier:
         return sum(vals) if vals else None
 
     def _apply_claim_overrides(self, concepts: tuple[ConceptVerificationInput, ...], rr_pk: str) -> tuple[ConceptVerificationInput, ...]:
-        resolutions = {r.resolution_pk: r for r in self.repository.list_verification_resolutions(rr_pk) if r.approval_state == "APPLIED"}
-        overrides = self.repository.list_verification_resolution_overrides(rr_pk)
+        rr = self.repository.get_verification_resolution_run(rr_pk)
+        if rr is None:
+            raise VerificationResolutionError(
+                f"Resolution run not found: {rr_pk}"
+            )
+
+        ancestors = self.repository.list_completed_resolution_ancestors(
+            source_note_run_pk=rr.source_note_run_pk
+        )
+        lineage = [r.resolution_run_pk for r in ancestors] + [rr_pk]
+
         replacement_by_claim: dict[str, str] = {}
-        for ov in overrides:
-            resolution = resolutions.get(ov.resolution_pk)
-            if resolution and resolution.action == "REVISE_CLAIM_TO_EVIDENCE" and ov.replacement_text:
-                replacement_by_claim[ov.original_target_pk] = ov.replacement_text
+
+        for lineage_pk in lineage:
+            resolutions = {
+                r.resolution_pk: r
+                for r in self.repository.list_verification_resolutions(lineage_pk)
+                if r.approval_state in {"APPLIED", "HUMAN_APPROVED"}
+                and r.action == "REVISE_CLAIM_TO_EVIDENCE"
+            }
+
+            for ov in self.repository.list_verification_resolution_overrides(
+                lineage_pk
+            ):
+                resolution = resolutions.get(ov.resolution_pk)
+                if resolution and ov.replacement_text:
+                    replacement_by_claim[ov.original_target_pk] = (
+                        ov.replacement_text
+                    )
         output = []
         for concept in concepts:
             claims = tuple(
@@ -458,7 +480,7 @@ class TargetedResolutionReverifier:
         sections = {s.section_pk: s.concept_id for s in self.repository.list_note_concept_sections(source_note_run_pk)}
         changed = set()
         for r in self.repository.list_verification_resolutions(rr_pk):
-            if r.approval_state != "APPLIED":
+            if r.approval_state not in {"APPLIED", "HUMAN_APPROVED"}:
                 continue
             if r.action in {"REWRITE_SUMMARY_TO_EVIDENCE", "ADD_SUPPORTING_CLAIM", "REVISE_CLAIM_TO_EVIDENCE"}:
                 changed.add(sections[r.section_pk])
@@ -546,7 +568,7 @@ class TargetedResolutionReverifier:
         if rr is None:
             raise VerificationResolutionError(f"Resolution run not found: {resolution_run_pk}")
         resolutions = self.repository.list_verification_resolutions(resolution_run_pk)
-        unresolved = [r for r in resolutions if r.approval_state not in {"APPLIED", "REJECTED"}]
+        unresolved = [r for r in resolutions if r.approval_state not in {"APPLIED", "HUMAN_APPROVED", "REJECTED"}]
         if unresolved:
             raise VerificationResolutionError(f"{len(unresolved)} resolution proposals remain unresolved")
         builder = ResolvedNoteBuilder(repository=self.repository, note_output_root=self.note_output_root)
@@ -639,7 +661,7 @@ class TargetedResolutionReverifier:
         )
 
     def _finalize_resolution(self, rr, verification_run_pk, resolved_note_run_pk, concept_count, changed_count, provider_calls, input_tokens, output_tokens, cost, mat):
-        resolutions = [r for r in self.repository.list_verification_resolutions(rr.resolution_run_pk) if r.approval_state == "APPLIED"]
+        resolutions = [r for r in self.repository.list_verification_resolutions(rr.resolution_run_pk) if r.approval_state in {"APPLIED", "HUMAN_APPROVED"}]
         accepted_source_sections = {r.section_pk for r in resolutions if r.action == "ACCEPT_RESOURCE_CONFLICT"}
         keep_hold_source_sections = {r.section_pk for r in resolutions if r.action == "KEEP_HOLD"}
         old_to_new = ResolvedNoteBuilder(repository=self.repository, note_output_root=self.note_output_root)._mapping(rr.source_note_run_pk, resolved_note_run_pk)["section"]

@@ -5434,6 +5434,51 @@ class LectureVaultRepository:
         finally:
             conn.close()
 
+    def list_completed_resolution_ancestors(
+        self, *, source_note_run_pk: str
+    ) -> list[VerificationResolutionRun]:
+        """Return completed ancestor runs, oldest first."""
+        conn = open_connection(self.db_path)
+        try:
+            ancestors = []
+            visited = set()
+            note_pk = source_note_run_pk
+
+            while True:
+                rows = conn.execute(
+                    """
+                    SELECT *
+                    FROM verification_resolution_runs
+                    WHERE resolved_note_run_pk = ?
+                      AND status = 'COMPLETED'
+                    """,
+                    (note_pk,),
+                ).fetchall()
+
+                if not rows:
+                    break
+                if len(rows) != 1:
+                    raise ValueError(
+                        "Ambiguous completed resolution ancestry"
+                    )
+
+                row = rows[0]
+                run_pk = row["resolution_run_pk"]
+
+                if run_pk in visited:
+                    raise ValueError("Resolution ancestry cycle detected")
+
+                visited.add(run_pk)
+                ancestors.append(
+                    _row_to_verification_resolution_run(row)
+                )
+                note_pk = row["source_note_run_pk"]
+
+            ancestors.reverse()
+            return ancestors
+        finally:
+            conn.close()
+
     def add_verification_resolution(
         self, *, resolution_run_pk: str, result_pk: str, action: str,
         requires_human: bool, rationale: str,

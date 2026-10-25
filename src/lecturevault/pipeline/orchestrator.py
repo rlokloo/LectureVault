@@ -432,7 +432,7 @@ class DefaultPipelineExecutor:
             output_root=self.app_config.paths.data_dir / "verification_resolution",
         ).plan(source_verification_run_pk=self._value(context, "verification_run_pk"))
         resolutions = self.repository.list_verification_resolutions(report.resolution_run_pk)
-        pending = [r for r in resolutions if r.approval_state not in {"APPLIED", "REJECTED"}]
+        pending = [r for r in resolutions if r.approval_state not in {"APPLIED", "REJECTED", "HUMAN_APPROVED"}]
         values = {"resolution_run_pk": report.resolution_run_pk}
         if pending:
             return StepOutcome(
