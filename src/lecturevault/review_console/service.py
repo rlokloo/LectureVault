@@ -129,6 +129,8 @@ class ReviewConsoleService:
                     end_sec=float(segment.end_sec),
                     raw_text=item.raw_text,
                     segment_text=segment.text,
+                    raw_start_char=item.raw_start_char,
+                    raw_end_char=item.raw_end_char,
                     ambiguity_type=item.ambiguity_type,
                     ambiguity_family=item.ambiguity_family,
                     detection_score=item.detection_score,

@@ -43,6 +43,8 @@ class AmbiguityReviewItem:
     end_sec: float
     raw_text: str
     segment_text: str
+    raw_start_char: int
+    raw_end_char: int
     ambiguity_type: str
     ambiguity_family: str
     detection_score: float | None

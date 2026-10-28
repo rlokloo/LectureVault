@@ -17,6 +17,15 @@ def _fmt_ms(milliseconds: int) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
+SEEK_STEP_MS = 3_000
+
+
+def clamp_seek_ms(position_ms: int, delta_ms: int, duration_ms: int) -> int:
+    """Clamp relative audio seeking to the loaded recording's boundaries."""
+    end = max(0, int(duration_ms))
+    return min(end, max(0, int(position_ms) + int(delta_ms)))
+
+
 class AudioEvidencePlayer(QWidget):
     """Non-destructive master-audio player with evidence-range seeking."""
 
@@ -36,6 +45,18 @@ class AudioEvidencePlayer(QWidget):
         self.play_button = QPushButton("▶ Play")
         self.play_button.setEnabled(False)
         self.play_button.clicked.connect(self._toggle)
+        self.back_three_button = QPushButton("−3s")
+        self.back_three_button.setToolTip("Seek backward 3 seconds")
+        self.back_three_button.setEnabled(False)
+        self.back_three_button.clicked.connect(
+            lambda: self._seek_relative(-SEEK_STEP_MS)
+        )
+        self.forward_three_button = QPushButton("+3s")
+        self.forward_three_button.setToolTip("Seek forward 3 seconds")
+        self.forward_three_button.setEnabled(False)
+        self.forward_three_button.clicked.connect(
+            lambda: self._seek_relative(SEEK_STEP_MS)
+        )
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 0)
         self.slider.sliderMoved.connect(self.player.setPosition)
@@ -45,7 +66,9 @@ class AudioEvidencePlayer(QWidget):
         self.provenance_label.setWordWrap(True)
 
         row = QHBoxLayout()
+        row.addWidget(self.back_three_button)
         row.addWidget(self.play_button)
+        row.addWidget(self.forward_three_button)
         row.addWidget(self.slider, 1)
         row.addWidget(self.time_label)
         layout = QVBoxLayout(self)
@@ -74,6 +97,8 @@ class AudioEvidencePlayer(QWidget):
         self.slider.setRange(0, self._display_duration_ms())
         self._render_time(0)
         self.play_button.setEnabled(True)
+        self.back_three_button.setEnabled(True)
+        self.forward_three_button.setEnabled(True)
         self.player.setSource(QUrl.fromLocalFile(str(candidate)))
 
     def clear(self) -> None:
@@ -86,6 +111,8 @@ class AudioEvidencePlayer(QWidget):
         self.slider.setValue(0)
         self.play_button.setText("▶ Play")
         self.play_button.setEnabled(False)
+        self.back_three_button.setEnabled(False)
+        self.forward_three_button.setEnabled(False)
         self.time_label.setText("00:00:00 / 00:00:00")
         self.evidence_label.setText("Evidence: —")
 
@@ -119,6 +146,19 @@ class AudioEvidencePlayer(QWidget):
             self._range_end_ms = None
             self.player.play()
             self.play_button.setText("⏸ Pause")
+
+    def _seek_relative(self, delta_ms: int) -> None:
+        if self._loaded_path is None:
+            return
+        duration = self._display_duration_ms()
+        if duration <= 0:
+            return
+        target = clamp_seek_ms(self.player.position(), delta_ms, duration)
+        # A manual +3s seek may leave the original evidence envelope. Let the
+        # user continue listening instead of instantly pausing at its old end.
+        if self._range_end_ms is not None and target >= self._range_end_ms:
+            self._range_end_ms = None
+        self.player.setPosition(target)
 
     def _position_changed(self, position: int) -> None:
         self.slider.blockSignals(True)

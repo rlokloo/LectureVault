@@ -7,7 +7,8 @@ from lecturevault.pipeline.orchestrator import PIPELINE_STEPS
 from lecturevault.review_console.service import ReviewConsoleService
 
 try:
-    from PySide6.QtCore import QThread, Qt, Signal
+    from PySide6.QtCore import QThread, QTimer, Qt, Signal
+    from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
     from PySide6.QtWidgets import (
         QApplication,
         QAbstractItemView,
@@ -34,6 +35,8 @@ except ImportError as exc:  # pragma: no cover - runtime dependency path
     raise RuntimeError('PySide6 is required for the Stage 12.2 Review Console') from exc
 
 from lecturevault.review_console.audio import AudioEvidencePlayer
+from lecturevault.review_console.highlight import qt_review_span
+from lecturevault.review_console.word_sync import WordSync, playback_cue, prepare_word_sync
 
 
 class ActionThread(QThread):
@@ -51,6 +54,32 @@ class ActionThread(QThread):
             self.failed.emit(str(exc))
 
 
+class WordTimingThread(QThread):
+    """Calculate optional local word cues without blocking the GUI."""
+
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, *, key: tuple, item, cache_dir, parent=None):
+        super().__init__(parent)
+        self.key = key
+        self.item = item
+        self.cache_dir = cache_dir
+
+    def run(self) -> None:
+        try:
+            result = prepare_word_sync(
+                audio_path=self.item.audio_path,
+                raw_text=self.item.segment_text,
+                start_sec=self.item.start_sec,
+                end_sec=self.item.end_sec,
+                cache_dir=self.cache_dir,
+            )
+            self.succeeded.emit(result)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class ReviewConsoleWindow(QMainWindow):
     def __init__(self, *, service: ReviewConsoleService, initial_lecture_id: str | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -61,6 +90,12 @@ class ReviewConsoleWindow(QMainWindow):
         self._verification_items = ()
         self._verification_snapshot = None
         self._preview_snapshot = None
+        self._word_timing_thread: WordTimingThread | None = None
+        self._word_timing_cache: dict[tuple, WordSync] = {}
+        self._word_active_key: tuple | None = None
+        self._word_pending_item = None
+        self._word_follow_last = None
+        self._word_static_selection = None
         self.setWindowTitle("LectureVault Review Console")
         self.resize(1180, 760)
         self._build_ui()
@@ -112,6 +147,9 @@ class ReviewConsoleWindow(QMainWindow):
         layout.addWidget(self.tabs, 1)
 
         self.audio_player = AudioEvidencePlayer()
+        self.audio_player.player.positionChanged.connect(
+            self._update_followed_word
+        )
         layout.addWidget(self.audio_player)
 
     def _pipeline_tab(self) -> QWidget:
@@ -143,6 +181,10 @@ class ReviewConsoleWindow(QMainWindow):
         self.raw_text = QTextEdit()
         self.raw_text.setReadOnly(True)
         self.raw_text.setMaximumHeight(150)
+        self.word_follow_status = QLabel(
+            "Yellow = review target. Blue = playback word (estimated, local word timing)."
+        )
+        self.word_follow_status.setWordWrap(True)
         form = QFormLayout()
         self.candidate_combo = QComboBox()
         self.custom_text = QLineEdit()
@@ -163,6 +205,7 @@ class ReviewConsoleWindow(QMainWindow):
         buttons.addWidget(self.play_segment_button)
         detail_layout.addWidget(self.ambiguity_title)
         detail_layout.addWidget(self.raw_text)
+        detail_layout.addWidget(self.word_follow_status)
         detail_layout.addLayout(form)
         detail_layout.addLayout(buttons)
         splitter.addWidget(details)
@@ -410,6 +453,13 @@ class ReviewConsoleWindow(QMainWindow):
         self._ambiguities = ()
         self.ambiguity_title.setText("No pending ambiguity")
         self.raw_text.clear()
+        self.raw_text.setExtraSelections([])
+        self._word_static_selection = None
+        self._word_active_key = None
+        self._word_follow_last = None
+        self.word_follow_status.setText(
+            "Yellow = review target. Blue = playback word (estimated)."
+        )
         self.candidate_combo.clear()
         self.custom_text.clear()
         for button in (self.accept_candidate_button, self.accept_custom_button, self.reject_button, self.play_segment_button):
@@ -430,6 +480,19 @@ class ReviewConsoleWindow(QMainWindow):
             f"{item.segment_id} · {item.ambiguity_family} · {item.start_sec:.3f}s–{item.end_sec:.3f}s"
         )
         self.raw_text.setPlainText(item.segment_text)
+        self._highlight_ambiguity(item)
+        self._word_follow_last = None
+        self._word_active_key = None
+        key = self._word_sync_key(item)
+        if key in self._word_timing_cache:
+            self._word_active_key = key
+            self._display_word_sync_status(self._word_timing_cache[key])
+            self._update_followed_word(self.audio_player.player.position())
+        else:
+            self.word_follow_status.setText(
+                "Yellow = review target. Play Segment to prepare local word follow. "
+                "Matched words appear in blue; the timestamps are estimates."
+            )
         self.candidate_combo.clear()
         for candidate in item.candidates:
             self.candidate_combo.addItem(
@@ -441,6 +504,41 @@ class ReviewConsoleWindow(QMainWindow):
         self.accept_custom_button.setEnabled(True)
         self.reject_button.setEnabled(True)
         self.play_segment_button.setEnabled(bool(item.audio_path))
+
+    def _highlight_ambiguity(self, item) -> None:
+        """Highlight only the immutable span of the selected ambiguity."""
+        self.raw_text.setExtraSelections([])
+        self._word_static_selection = None
+        # Qt can normalize line endings. Never highlight at guessed positions.
+        if self.raw_text.toPlainText() != item.segment_text:
+            return
+        positions = qt_review_span(
+            item.segment_text,
+            item.raw_text,
+            item.raw_start_char,
+            item.raw_end_char,
+        )
+        if positions is None:
+            return
+        start, end = positions
+        cursor = QTextCursor(self.raw_text.document())
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+
+        selection = QTextEdit.ExtraSelection()
+        selection.cursor = cursor
+        selected_format = QTextCharFormat()
+        selected_format.setBackground(QColor("#FFF176"))
+        selected_format.setForeground(QColor("#202020"))
+        selection.format = selected_format
+        self._word_static_selection = selection
+        self.raw_text.setExtraSelections([selection])
+
+        # Scroll to the occurrence without painting a competing blue selection.
+        scroll_cursor = QTextCursor(self.raw_text.document())
+        scroll_cursor.setPosition(start)
+        self.raw_text.setTextCursor(scroll_cursor)
+        self.raw_text.ensureCursorVisible()
 
     def _accept_candidate(self) -> None:
         item = self._selected_ambiguity()
@@ -483,8 +581,149 @@ class ReviewConsoleWindow(QMainWindow):
             return
         try:
             self.audio_player.play_range(item.audio_path, item.start_sec, item.end_sec)
+            self._start_word_follow(item)
         except Exception as exc:
             self._show_error(str(exc))
+
+    @staticmethod
+    def _word_sync_key(item) -> tuple:
+        return (
+            str(item.audio_path), str(item.segment_pk),
+            float(item.start_sec), float(item.end_sec), item.segment_text,
+        )
+
+    def _display_word_sync_status(self, result: WordSync) -> None:
+        if result.words:
+            self.word_follow_status.setText(
+                f"Word follow: {result.matched_token_count}/{result.raw_token_count} "
+                f"RAW words matched ({result.coverage:.0%}; approximate timing). "
+                "Blue = timed match; pale blue = short-gap estimate; "
+                "yellow = review target. Long or uncertain gaps remain unmarked."
+            )
+        else:
+            self.word_follow_status.setText(
+                "Word follow unavailable for this segment; review target remains yellow."
+            )
+
+    def _start_word_follow(self, item) -> None:
+        key = self._word_sync_key(item)
+        if key in self._word_timing_cache:
+            self._word_active_key = key
+            self._word_follow_last = None
+            self._display_word_sync_status(self._word_timing_cache[key])
+            self._update_followed_word(self.audio_player.player.position())
+            return
+        if self._word_timing_thread is not None and self._word_timing_thread.isRunning():
+            if self._word_timing_thread.key != key:
+                self._word_pending_item = item
+                self.word_follow_status.setText(
+                    "Word timing is in progress for another segment; "
+                    "this segment will be prepared next."
+                )
+            return
+        if not item.audio_path:
+            return
+        # Avoid extracting the long chunk if the optional local backend
+        # has not been installed. Playback itself must still work.
+        import importlib.util
+        if importlib.util.find_spec("faster_whisper") is None:
+            self.word_follow_status.setText(
+                "Word follow requires the optional local package: "
+                "pip install faster-whisper. Normal audio playback still works."
+            )
+            return
+        self._word_pending_item = None
+        self.word_follow_status.setText(
+            "Preparing local word timing in the background (one-time model "
+            "download may be needed). Audio playback continues. "
+            "This does not call OpenAI or modify the RAW transcript."
+        )
+        cache_dir = (
+            self.service.app_config.paths.data_dir
+            / "review_console" / "word_follow"
+        )
+        worker = WordTimingThread(
+            key=key, item=item, cache_dir=cache_dir, parent=self,
+        )
+        worker.succeeded.connect(lambda result, k=key: self._word_sync_ready(k, result))
+        worker.failed.connect(lambda message, k=key: self._word_sync_failed(k, message))
+        worker.finished.connect(self._word_sync_finished)
+        self._word_timing_thread = worker
+        worker.start()
+
+    def _word_sync_ready(self, key: tuple, result: WordSync) -> None:
+        self._word_timing_cache[key] = result
+        selected = self._selected_ambiguity()
+        if selected is not None and self._word_sync_key(selected) == key:
+            self._word_active_key = key
+            self._word_follow_last = None
+            self._display_word_sync_status(result)
+            self._update_followed_word(self.audio_player.player.position())
+
+    def _word_sync_failed(self, key: tuple, message: str) -> None:
+        selected = self._selected_ambiguity()
+        if selected is not None and self._word_sync_key(selected) == key:
+            self.word_follow_status.setText(
+                "Word follow unavailable: " + message
+            )
+        # Never replace an unavailable alignment with proportional word timing.
+
+    def _word_sync_finished(self) -> None:
+        worker = self._word_timing_thread
+        if worker is not None:
+            worker.deleteLater()
+        self._word_timing_thread = None
+        pending = self._word_pending_item
+        self._word_pending_item = None
+        selected = self._selected_ambiguity()
+        if (
+            pending is not None and selected is not None
+            and self._word_sync_key(selected) == self._word_sync_key(pending)
+        ):
+            QTimer.singleShot(0, lambda: self._start_word_follow(pending))
+
+    def _update_followed_word(self, position_ms: int) -> None:
+        item = self._selected_ambiguity()
+        if item is None:
+            return
+        key = self._word_sync_key(item)
+        result = self._word_timing_cache.get(key) if key == self._word_active_key else None
+        cue = (
+            playback_cue(result.words, int(position_ms), item.segment_text)
+            if result is not None else None
+        )
+        word = cue.word if cue is not None else None
+        signature = (
+            key, word.raw_start_char, word.raw_end_char, cue.estimated
+        ) if cue is not None else None
+        if signature == self._word_follow_last:
+            return
+        self._word_follow_last = signature
+        selections = [self._word_static_selection] if self._word_static_selection else []
+        if word is not None and self.raw_text.toPlainText() == item.segment_text:
+            token_text = item.segment_text[word.raw_start_char:word.raw_end_char]
+            positions = qt_review_span(
+                item.segment_text, token_text, word.raw_start_char,
+                word.raw_end_char,
+            )
+            if positions is not None:
+                cursor = QTextCursor(self.raw_text.document())
+                cursor.setPosition(positions[0])
+                cursor.setPosition(positions[1], QTextCursor.MoveMode.KeepAnchor)
+                highlight = QTextEdit.ExtraSelection()
+                highlight.cursor = cursor
+                fmt = QTextCharFormat()
+                fmt.setBackground(QColor(
+                    "#B3E5FC" if cue.estimated else "#80D8FF"
+                ))
+                fmt.setForeground(QColor("#123242"))
+                highlight.format = fmt
+                selections.append(highlight)
+                scroll = QTextCursor(self.raw_text.document())
+                scroll.setPosition(positions[0])
+                self.raw_text.setTextCursor(scroll)
+                self.raw_text.ensureCursorVisible()
+        self.raw_text.setExtraSelections(selections)
 
     def _refresh_preview(self, lecture_id: str, run_pk: str | None) -> None:
         try:
@@ -792,6 +1031,19 @@ class ReviewConsoleWindow(QMainWindow):
 
     def _show_error(self, message: str) -> None:
         QMessageBox.critical(self, "LectureVault Review Console", message)
+
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if self._word_timing_thread is not None and self._word_timing_thread.isRunning():
+            QMessageBox.information(
+                self,
+                "Local word timing in progress",
+                "Word timing is still processing. Finish the current local operation "
+                "before closing Review Console.",
+            )
+            event.ignore()
+            return
+        super().closeEvent(event)
 
 
 def run_review_console(*, service: ReviewConsoleService, initial_lecture_id: str | None = None) -> int:

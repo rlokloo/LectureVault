@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from pathlib import Path
 import logging
 import sys
 
@@ -186,6 +187,32 @@ class ResourcePreparationThread(QThread):
             self.failed.emit(str(exc))
 
 
+
+class LecturePipelineThread(QThread):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, *, service, lecture_id: str, parent=None):
+        super().__init__(parent)
+        self.service = service
+        self.lecture_id = lecture_id
+
+    def run(self) -> None:
+        try:
+            LOGGER.info(
+                "GUI lecture pipeline starting | lecture_id=%s",
+                self.lecture_id,
+            )
+            result = self.service.start_pipeline(self.lecture_id)
+            self.succeeded.emit(result)
+        except Exception as exc:
+            LOGGER.exception(
+                "GUI lecture pipeline failed | lecture_id=%s",
+                self.lecture_id,
+            )
+            self.failed.emit(str(exc))
+
+
 class ExistingLectureResourceDialog(QDialog):
     """Small post-recording editor for explicit PRIMARY resource bindings."""
 
@@ -319,6 +346,8 @@ class RecorderWindow(QMainWindow):
         audio_processor: AudioProcessor | None = None,
         audio_importer: ExternalAudioImporter | None = None,
         resource_binding_service: LectureResourceBindingService | None = None,
+        pipeline_config: AppConfig | None = None,
+        pipeline_repository: LectureVaultRepository | None = None,
     ) -> None:
         super().__init__()
         self.controller = controller
@@ -334,6 +363,17 @@ class RecorderWindow(QMainWindow):
         self._resource_selection = ResourceSelectionModel()
         self._prepared_resources: dict[str, PreparedLectureResource] = {}
         self._resource_errors: dict[str, str] = {}
+
+        self.pipeline_config = pipeline_config
+        self.pipeline_repository = pipeline_repository
+        self._pipeline_thread: LecturePipelineThread | None = None
+        self._pipeline_service = None
+        self._review_console_window = None
+
+        self._ready_lecture_id: str | None = None
+        self._resources_bound_for_lecture = False
+        self._stage3_failed = False
+        self._pipeline_started_lectures: set[str] = set()
 
         LOGGER.info(
             "Recorder GUI window initialized | course_count=%s | audio_processor=%s | audio_importer=%s | resource_binding=%s",
@@ -493,6 +533,25 @@ class RecorderWindow(QMainWindow):
         self.last_event_label.setWordWrap(True)
         monitor_layout.addWidget(self.last_event_label)
         layout.addWidget(monitor_group)
+
+        pipeline_group = QGroupBox("Lecture processing")
+        pipeline_layout = QVBoxLayout(pipeline_group)
+
+        self.process_lecture_button = QPushButton(
+            "Start Lecture Processing..."
+        )
+        self.process_lecture_button.setEnabled(False)
+        self.process_lecture_button.clicked.connect(
+            self.start_lecture_processing
+        )
+        pipeline_layout.addWidget(self.process_lecture_button)
+
+        self.pipeline_status_label = QLabel(
+            "Register audio and bind PRIMARY resources first."
+        )
+        self.pipeline_status_label.setWordWrap(True)
+        pipeline_layout.addWidget(self.pipeline_status_label)
+        layout.addWidget(pipeline_group)
 
         self._ui_timer = QTimer(self)
         self._ui_timer.setInterval(100)
@@ -870,6 +929,13 @@ class RecorderWindow(QMainWindow):
                         "Recording started, resource binding needs attention",
                         f"Audio recording is active, but LectureVault could not bind the selected resources.\n\n{bind_exc}",
                     )
+            self._ready_lecture_id = session.lecture_id
+            self._resources_bound_for_lecture = (
+                bool(prepared) and bound_count == len(prepared)
+            )
+            self._stage3_failed = False
+            self._update_pipeline_button()
+
             self._paused = False
             self._set_recording_controls(active=True, paused=False)
             self.last_event_label.setText(
@@ -950,7 +1016,9 @@ class RecorderWindow(QMainWindow):
                 finalized.result.duration_sec,
                 finalized.recording.master_audio_path,
             )
+            self._ready_lecture_id = finalized.lecture.lecture_id
             self._refresh_sequence()
+            self._update_pipeline_button()
             if self.auto_process_checkbox.isChecked() and self.audio_processor is not None:
                 self._start_audio_processing(finalized.lecture.lecture_id)
         except Exception as exc:
@@ -1011,6 +1079,7 @@ class RecorderWindow(QMainWindow):
         self.statusBar().showMessage("Stage 3 audio processing complete")
 
     def _audio_processing_failed(self, message: str) -> None:
+        self._stage3_failed = True
         LOGGER.error("GUI Stage 3 processing reported failure | error=%s", message)
         self.last_event_label.setText("Audio processing failed; recording remains preserved.")
         self.statusBar().showMessage("Stage 3 audio processing failed")
@@ -1026,6 +1095,7 @@ class RecorderWindow(QMainWindow):
         if self._processing_thread is not None:
             self._processing_thread.deleteLater()
         self._processing_thread = None
+        self._update_pipeline_button()
 
     def import_existing_audio(self) -> None:
         if self.audio_importer is None:
@@ -1043,6 +1113,10 @@ class RecorderWindow(QMainWindow):
             LOGGER.info("GUI audio import cancelled by user")
             return
         LOGGER.info("GUI audio import selected | source=%s", source_path)
+        self._ready_lecture_id = None
+        self._resources_bound_for_lecture = False
+        self._stage3_failed = False
+        self._update_pipeline_button()
         try:
             course_code, term = self._selected_course()
             qdate = self.date_edit.date()
@@ -1101,7 +1175,15 @@ class RecorderWindow(QMainWindow):
             bound_count,
             result.processing_error or "",
         )
+        selected_count = len(self._resource_selection.paths())
+        self._ready_lecture_id = result.lecture.lecture_id
+        self._resources_bound_for_lecture = (
+            selected_count > 0
+            and bound_count == selected_count
+        )
+        self._stage3_failed = bool(result.processing_error)
         self._refresh_sequence()
+        self._update_pipeline_button()
 
     def _audio_import_failed(self, message: str) -> None:
         LOGGER.error("GUI external audio import reported failure | error=%s", message)
@@ -1114,6 +1196,7 @@ class RecorderWindow(QMainWindow):
         if self._import_thread is not None:
             self._import_thread.deleteLater()
         self._import_thread = None
+        self._update_pipeline_button()
 
     def _update_live_metrics(self) -> None:
         if not self.controller.is_active:
@@ -1121,7 +1204,171 @@ class RecorderWindow(QMainWindow):
         self.timer_label.setText(_format_duration(self.controller.position_sec))
         self.input_meter.setValue(int(round(self.controller.input_level * 100)))
 
+
+    def _update_pipeline_button(self) -> None:
+        if not hasattr(self, "process_lecture_button"):
+            return
+
+        busy = (
+            self.controller.is_active
+            or any(
+                thread is not None and thread.isRunning()
+                for thread in (
+                    self._processing_thread,
+                    self._import_thread,
+                    self._resource_thread,
+                    self._pipeline_thread,
+                )
+            )
+        )
+
+        ready = (
+            self.pipeline_config is not None
+            and self.pipeline_repository is not None
+            and self._ready_lecture_id is not None
+            and self._resources_bound_for_lecture
+            and not self._stage3_failed
+            and self._ready_lecture_id
+                not in self._pipeline_started_lectures
+            and not busy
+        )
+
+        self.process_lecture_button.setEnabled(bool(ready))
+
+        if ready:
+            self.pipeline_status_label.setText(
+                f"Ready to process: {self._ready_lecture_id}"
+            )
+
+    def start_lecture_processing(self) -> None:
+        self._update_pipeline_button()
+        if not self.process_lecture_button.isEnabled():
+            QMessageBox.warning(
+                self,
+                "Lecture not ready",
+                "Finish audio registration and PRIMARY resource "
+                "binding before starting the pipeline.",
+            )
+            return
+
+        lecture_id = self._ready_lecture_id
+        assert lecture_id is not None
+        assert self.pipeline_config is not None
+        assert self.pipeline_repository is not None
+
+        configured = self.pipeline_config.obsidian.vault_path
+        initial_dir = (
+            str(Path(configured).expanduser())
+            if configured is not None
+            else str(Path.home())
+        )
+
+        vault = QFileDialog.getExistingDirectory(
+            self,
+            "Choose Obsidian Vault for this lecture",
+            initial_dir,
+        )
+        if not vault:
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "Start Lecture Processing",
+            f"Lecture: {lecture_id}\n"
+            f"Obsidian Vault: {vault}\n\n"
+            "The pipeline may invoke OpenAI APIs and incur costs. "
+            "Human Review may be required before publication.\n\n"
+            "Start processing?",
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        from lecturevault.review_console.service import ReviewConsoleService
+
+        self._pipeline_service = ReviewConsoleService(
+            app_config=self.pipeline_config,
+            course_configs=tuple(self.courses),
+            repository=self.pipeline_repository,
+            vault_path=Path(vault),
+        )
+
+        thread = LecturePipelineThread(
+            service=self._pipeline_service,
+            lecture_id=lecture_id,
+            parent=self,
+        )
+        thread.succeeded.connect(self._pipeline_succeeded)
+        thread.failed.connect(self._pipeline_failed)
+        thread.finished.connect(self._pipeline_finished)
+
+        self._pipeline_started_lectures.add(lecture_id)
+        self._pipeline_thread = thread
+        self._set_processing_controls(True)
+        self.process_lecture_button.setEnabled(False)
+        self.pipeline_status_label.setText(
+            f"Processing {lecture_id}..."
+        )
+        thread.start()
+
+    def _pipeline_succeeded(self, result) -> None:
+        self.pipeline_status_label.setText(
+            f"Pipeline {result.status}: {result.pipeline_run_pk}"
+        )
+        LOGGER.info(
+            "GUI pipeline result | run=%s | status=%s",
+            result.pipeline_run_pk,
+            result.status,
+        )
+
+        if result.status == "WAITING_FOR_REVIEW":
+            from lecturevault.review_console.window import (
+                ReviewConsoleWindow,
+            )
+            self._review_console_window = ReviewConsoleWindow(
+                service=self._pipeline_service,
+                initial_lecture_id=self._ready_lecture_id,
+            )
+            self._review_console_window.show()
+        else:
+            QMessageBox.information(
+                self,
+                "Lecture Pipeline",
+                f"Pipeline status: {result.status}\n"
+                f"Run: {result.pipeline_run_pk}",
+            )
+
+    def _pipeline_failed(self, message: str) -> None:
+        self.pipeline_status_label.setText(
+            "Pipeline failed. Existing artifacts are preserved."
+        )
+        QMessageBox.critical(
+            self,
+            "Lecture Pipeline Failed",
+            message
+            + "\n\nInspect the existing run in Review Console "
+              "before starting another run.",
+        )
+
+    def _pipeline_finished(self) -> None:
+        self._set_processing_controls(False)
+        if self._pipeline_thread is not None:
+            self._pipeline_thread.deleteLater()
+        self._pipeline_thread = None
+        self._update_pipeline_button()
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API name
+        if self._pipeline_thread is not None and self._pipeline_thread.isRunning():
+            QMessageBox.information(
+                self,
+                "Lecture pipeline is running",
+                "The pipeline is still processing. Keep LectureVault "
+                "open until the current operation finishes.",
+            )
+            event.ignore()
+            return
         if self._resource_thread is not None and self._resource_thread.isRunning():
             QMessageBox.information(
                 self,
@@ -1210,6 +1457,8 @@ def run_recorder_gui(
         audio_processor=audio_processor,
         audio_importer=audio_importer,
         resource_binding_service=resource_binding_service,
+        pipeline_config=app_config,
+        pipeline_repository=repository,
     )
     window.show()
     exit_code = int(app.exec())
